@@ -1,0 +1,10 @@
+astro_render
+__pycache__/
+*.pyc
+*.fit
+*.fits
+*.nef
+*.NEF
+*.jpg
+*.tmp
+saved_stacks/

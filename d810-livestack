@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! -x "$DIR/astro_render" ]]; then
+  make -C "$DIR"
+fi
+exec python3 "$DIR/d810_livestack.py" "$@"
