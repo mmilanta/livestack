@@ -457,7 +457,7 @@ def main():
 
     g_star = ap.add_argument_group("Star detection")
     g_star.add_argument("--sigma", type=float, default=3.5, help="Star detection threshold above noise")
-    g_star.add_argument("--radius", type=int, default=4, help="Star PSF search radius in pixels")
+    g_star.add_argument("--radius", type=int, default=5, help="Star PSF search radius in pixels")
     g_star.add_argument("--roundness", type=float, default=0.4, help="Minimum star roundness (0.0-0.95)")
     g_star.add_argument("--relax", action="store_true", help="Relax star-shape checks (setfindstar -relax=on)")
 
