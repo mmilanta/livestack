@@ -216,9 +216,61 @@ static bool write_jpeg(const std::string &path, const std::vector<unsigned char>
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+static bool write_fits_rgb16(const std::string &path, const ImageData &img) {
+    std::string spec = "!" + path; // '!' tells cfitsio to overwrite if exists
+    fitsfile *fptr = nullptr;
+    int status = 0;
+    if (fits_create_file(&fptr, spec.c_str(), &status)) {
+        fits_report_error(stderr, status);
+        return false;
+    }
+    long naxes[3] = {img.w, img.h, img.c};
+    int naxis = (img.c == 3) ? 3 : 2;
+    if (fits_create_img(fptr, USHORT_IMG, naxis, naxes, &status)) {
+        fits_report_error(stderr, status);
+        fits_close_file(fptr, &status);
+        return false;
+    }
+    size_t npix = (size_t)img.w * img.h;
+    std::vector<uint16_t> buf(npix);
+    for (int ch = 0; ch < img.c; ++ch) {
+        // Store bottom-up (standard Siril FITS orientation)
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < img.h; ++y) {
+            const float *src_row = img.planes[ch].data() + (size_t)(img.h - 1 - y) * img.w;
+            uint16_t *dst_row = buf.data() + (size_t)y * img.w;
+            for (int x = 0; x < img.w; ++x) {
+                float v = std::clamp(src_row[x], 0.0f, 1.0f);
+                dst_row[x] = (uint16_t)(v * 65535.0f + 0.5f);
+            }
+        }
+        long fpixel[3] = {1, 1, ch + 1};
+        if (fits_write_pix(fptr, TUSHORT, fpixel, (long long)npix, buf.data(), &status)) {
+            fits_report_error(stderr, status);
+            fits_close_file(fptr, &status);
+            return false;
+        }
+    }
+    fits_close_file(fptr, &status);
+    return status == 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 4 && std::string(argv[1]) == "--raw2fits") {
+        ImageData img;
+        if (!load_raw(argv[2], img)) {
+            std::fprintf(stderr, "Failed to decode RAW: %s\n", argv[2]);
+            return 2;
+        }
+        if (!write_fits_rgb16(argv[3], img)) {
+            std::fprintf(stderr, "Failed to write FITS: %s\n", argv[3]);
+            return 3;
+        }
+        return 0;
+    }
+
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <input.fit|input.nef> <output.jpg> [max_width=1920] [target_bg=0.20] [shadow_clip=-2.8]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [--raw2fits <in.nef> <out.fit>] | <input.fit|input.nef> <output.jpg> [max_width=1920] [target_bg=0.20] [shadow_clip=-2.8]\n", argv[0]);
         return 1;
     }
 
