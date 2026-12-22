@@ -249,8 +249,8 @@ class SirilPipe:
 
 
 class MpvViewer:
-    """Opens an mpv window immediately and reloads images cleanly over JSON IPC
-    with a persistent top-left status overlay (never fades out)."""
+    """Opens an mpv window immediately and reloads images cleanly over a PERSISTENT
+    JSON IPC socket so the top-left osd-overlay stays permanently visible."""
 
     # ASS colors are BGR (&HBBGGRR&)
     COLORS = {
@@ -265,9 +265,34 @@ class MpvViewer:
         self.show_osd = show_osd
         self.sock_path = work_dir / "mpv.sock"
         self.proc = None
+        self.sock = None
         self.toggle = 0
 
+    def _connect(self) -> bool:
+        if self.sock is not None:
+            return True
+        if not self.sock_path.exists():
+            return False
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(1.5)
+            s.connect(str(self.sock_path))
+            s.setblocking(False)
+            self.sock = s
+            return True
+        except OSError:
+            return False
+
+    def _disconnect(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
     def start(self, initial_msg: str = "Waiting for frames..."):
+        self._disconnect()
         self.sock_path.unlink(missing_ok=True)
         self.proc = subprocess.Popen(
             [
@@ -277,28 +302,34 @@ class MpvViewer:
                 "--idle=yes",
                 "--keep-open=yes",
                 "--image-display-duration=inf",
+                "--osd-level=1",
                 f"--input-ipc-server={self.sock_path}",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         for _ in range(40):
-            if self.sock_path.exists():
+            if self.sock_path.exists() and self._connect():
                 break
             time.sleep(0.1)
         self.set_overlay(initial_msg, state="waiting", title="Live Stack — Waiting")
 
-    def _send(self, cmd):
-        if not self.sock_path.exists():
+    def _send(self, cmd) -> bool:
+        if not self._connect():
             return False
         try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.settimeout(1.5)
-                s.connect(str(self.sock_path))
-                s.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
-                s.recv(4096)
+            # Drain any pending mpv event lines so the socket receive buffer stays empty
+            while True:
+                try:
+                    if not self.sock.recv(65536):
+                        self._disconnect()
+                        return False
+                except BlockingIOError:
+                    break
+            self.sock.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
             return True
         except OSError:
+            self._disconnect()
             return False
 
     def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
@@ -341,6 +372,7 @@ class MpvViewer:
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.terminate()
+        self._disconnect()
         self.sock_path.unlink(missing_ok=True)
 
 
