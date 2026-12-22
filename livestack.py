@@ -301,15 +301,18 @@ class MpvViewer:
         except OSError:
             return False
 
-    def set_overlay(self, text: str, state: str = "stacking", title: str = None):
+    def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
         if title:
             self._send(["set_property", "title", title])
         if not self.show_osd:
             return
         color = self.COLORS.get(state, self.COLORS["stacking"])
-        # Escape ASS braces if any
         safe = text.replace("{", "(").replace("}", ")")
         ass = f"{{\\an7\\pos(18,14)\\fs26\\b1\\bord2\\shad1\\c{color}\\3c&H000000&}}{safe}"
+        if subtext:
+            safe_sub = subtext.replace("{", "(").replace("}", ")")
+            sub_col = "&H3355FF&" if slow else "&HBBBBBB&"
+            ass += f"\\N{{\\fs18\\b0\\c{sub_col}}}{safe_sub}"
         self._send({
             "name": "osd-overlay",
             "id": 1,
@@ -317,7 +320,8 @@ class MpvViewer:
             "data": ass,
         })
 
-    def show(self, jpg_path: Path, osd_text: str = "", state: str = "stacking", title: str = None):
+    def show(self, jpg_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
+             subtext: str = "", slow: bool = False):
         if not jpg_path.exists():
             return
         if self.proc is None or self.proc.poll() is not None:
@@ -327,7 +331,8 @@ class MpvViewer:
         shutil.copy2(jpg_path, slot)
         self._send(["loadfile", str(slot), "replace"])
         if osd_text:
-            self.set_overlay(osd_text, state=state, title=title or f"Live Stack · {osd_text}")
+            self.set_overlay(osd_text, state=state, title=title or f"Live Stack · {osd_text}",
+                             subtext=subtext, slow=slow)
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -472,6 +477,29 @@ def main():
     seen = set() if args.existing else {p.name for p in existing}
     stack_count = 0
     miss_streak = 0
+    last_frame_mtime = None
+    cadence_s = None
+    total_dropped = 0
+
+    def timing_status(proc_s: float, frame_mtime: float, dropped_now: int):
+        lag_s = max(0.0, time.time() - frame_mtime)
+        # Check if another frame is ALREADY waiting in the folder right now
+        queued_now = len([p for p in list_inputs(watch_dir) if p.name not in seen])
+        is_slow = (
+            dropped_now > 0
+            or queued_now > 0
+            or (cadence_s is not None and proc_s > cadence_s * 0.90)
+        )
+        parts = [f"proc {proc_s:.1f}s"]
+        if cadence_s is not None:
+            parts.append(f"in every {cadence_s:.1f}s")
+        parts.append(f"lag {lag_s:.1f}s")
+        if queued_now > 0:
+            parts.append(f"queued {queued_now}")
+        if total_dropped > 0:
+            parts.append(f"dropped {total_dropped}")
+        prefix = "SLOW (accumulating delay) · " if is_slow else "OK · "
+        return prefix + " · ".join(parts), is_slow
 
     def maybe_save(tag="stack"):
         if args.save_min > 0 and stack_count >= args.save_min and live_fits.exists():
@@ -505,7 +533,10 @@ def main():
                 time.sleep(0.15)
                 continue
 
+            dropped_now = 0
             if not args.existing and len(unseen) > 1:
+                dropped_now = len(unseen) - 1
+                total_dropped += dropped_now
                 for skipped in unseen[:-1]:
                     seen.add(skipped.name)
                 latest = unseen[-1]
@@ -515,6 +546,13 @@ def main():
 
             if not wait_stable(latest):
                 continue
+
+            frame_mtime = latest.stat().st_mtime
+            if last_frame_mtime is not None:
+                dt_in = frame_mtime - last_frame_mtime
+                if 0.3 < dt_in < 120.0:
+                    cadence_s = dt_in if cadence_s is None else (0.65 * cadence_s + 0.35 * dt_in)
+            last_frame_mtime = frame_mtime
 
             t0 = time.monotonic()
             now = datetime.now().strftime("%H:%M:%S")
@@ -543,6 +581,8 @@ def main():
                     shutil.copy2(cand_jpg, live_jpg)
                 else:
                     render_fits_jpg(live_fits, live_jpg, args.width, args.stretch, args.clip, args.linked)
+                proc_s = time.monotonic() - t0
+                sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                 extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
                 osd = f"STACKING: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
                 if viewer:
@@ -550,31 +590,40 @@ def main():
                         live_jpg,
                         osd,
                         state=("stacking" if stack_count >= 2 else "single"),
-                        title=f"Live Stack ({stack_count}f)",
+                        title=f"Live Stack ({stack_count}f){' [SLOW]' if is_slow else ''}",
+                        subtext=sub,
+                        slow=is_slow,
                     )
-                print(f"[{now}] {latest.name} -> {osd} ({time.monotonic()-t0:.2f}s)", flush=True)
+                print(f"[{now}] {latest.name} -> {osd} | {sub}", flush=True)
             else:
                 miss_streak += 1
                 if miss_streak < max(1, args.max_misses) and stack_count > 0:
+                    proc_s = time.monotonic() - t0
+                    sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                     if viewer:
                         viewer.set_overlay(
                             f"STACKING: {stack_count} frames (skipped {miss_streak}/{args.max_misses})",
                             state="single",
                             title=f"Live Stack ({stack_count}f)",
+                            subtext=sub,
+                            slow=is_slow,
                         )
-                    print(f"[{now}] {latest.name} -> SKIPPED (miss {miss_streak}/{args.max_misses}, keeping {stack_count}f stack)", flush=True)
+                    print(f"[{now}] {latest.name} -> SKIPPED ({miss_streak}/{args.max_misses}) | {sub}", flush=True)
                 else:
                     # IMMEDIATELY push cand_jpg to mpv BEFORE resetting Siril — zero UI wait!
                     prev = stack_count
                     shutil.copy2(cand_jpg, live_jpg)
+                    ui_dt = time.monotonic() - t0
+                    sub_ui, is_slow_ui = timing_status(ui_dt, frame_mtime, dropped_now)
                     if viewer:
                         viewer.show(
                             live_jpg,
                             f"NEW ANGLE · 1 frame ({latest.name})",
                             state="single",
                             title="Live Stack (1f — reset)",
+                            subtext=sub_ui,
+                            slow=is_slow_ui,
                         )
-                    ui_dt = time.monotonic() - t0
 
                     maybe_save("auto")
                     miss_streak = 0
@@ -583,9 +632,19 @@ def main():
 
                     # Seed Siril with the ALREADY-CONVERTED FITS (no second RAW decode!)
                     ok2, _, _ = siril.livestack_fits(fits_in)
+                    total_s = time.monotonic() - t0
+                    sub_tot, is_slow_tot = timing_status(total_s, frame_mtime, dropped_now)
                     if ok2:
                         stack_count = 1
-                        print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1f | UI {ui_dt:.2f}s, total {time.monotonic()-t0:.2f}s)", flush=True)
+                        if viewer and is_slow_tot != is_slow_ui:
+                            viewer.set_overlay(
+                                f"NEW ANGLE · 1 frame ({latest.name})",
+                                state="single",
+                                title=f"Live Stack (1f){' [SLOW]' if is_slow_tot else ''}",
+                                subtext=sub_tot,
+                                slow=is_slow_tot,
+                            )
+                        print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1f | UI {ui_dt:.2f}s) | {sub_tot}", flush=True)
                     else:
                         siril.reset()
                         if viewer:
@@ -593,8 +652,10 @@ def main():
                                 f"LIVE RAW · 0 stacked ({latest.name})",
                                 state="raw",
                                 title="Live Stack (raw)",
+                                subtext=sub_tot,
+                                slow=is_slow_tot,
                             )
-                        print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s)", flush=True)
+                        print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s) | {sub_tot}", flush=True)
 
             prune_rolling()
     finally:
