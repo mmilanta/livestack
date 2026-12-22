@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Minimal auto-resetting live stacker watching a folder.
+Minimal, low-latency auto-resetting live stacker watching a folder.
 
-- Watches a directory for incoming .nef / .fit images (taken with gphoto2 or anything else).
-- Converts DSLR RAWs (.nef etc.) via astro_render --raw2fits (fast 2x2 binned 16-bit RGB FITS)
-  and feeds each frame to headless Siril (siril-cli -p).
-- If it matches the current stack -> stacks it and updates the live mpv window + live.jpg.
-- If it fails to match (e.g. camera moved) -> saves previous stack (if >= 3 frames),
-  resets Siril onto that latest image, and immediately displays it.
+- Watches a directory for incoming .nef / .fit images (captured externally with gphoto2 etc.).
+- Converts DSLR RAWs into FITS + stretched preview in a single fast C++ pass (astro_render --prepare).
+- Feeds FITS to headless Siril (siril-cli -p):
+  * Match succeeds -> updates live.jpg + mpv with the deeper stacked image.
+  * Match fails (camera moved) -> IMMEDIATELY displays the new frame in mpv, auto-saves
+    previous stack if >= --save-min frames, and resets Siril onto the already-converted FITS.
 """
 
 import argparse
@@ -33,13 +33,28 @@ IMAGE_EXTS = FITS_EXTS | RAW_EXTS
 
 
 class SirilPipe:
+    DONE_MARKERS = (
+        "log: waiting for second image",
+        "log: time to process the last image for live stacking:",
+        "log: execution time:",
+        "log: preparing sequence processing failed",
+        "log: sequence processing failed",
+        "log: failed to open",
+        "log: stacking failed",
+        "log: registration failed",
+        "log: live stacking failed",
+        "log: aborted",
+    )
+
     FAIL_PATTERNS = (
         "cannot perform star matching",
         "images that failed",
+        "preparing sequence processing failed",
         "sequence processing failed",
         "not enough stars",
         "registration failed",
         "stacking failed",
+        "live stacking failed",
         "failed to open",
         "failed to",
         "not stacked",
@@ -47,16 +62,50 @@ class SirilPipe:
         "skipped",
     )
 
-    def __init__(self, work_dir: Path, sigma: float = 3.5, rotate: bool = True):
+    def __init__(
+        self,
+        work_dir: Path,
+        sigma: float = 3.5,
+        radius: int = 4,
+        roundness: float = 0.4,
+        relax: bool = False,
+        rotate: bool = True,
+        bits32: bool = False,
+        dark: Path = None,
+        flat: Path = None,
+    ):
         self.work_dir = work_dir
         self.sigma = sigma
+        self.radius = radius
+        self.roundness = roundness
+        self.relax = relax
         self.rotate = rotate
+        self.bits32 = bits32
+        self.dark = dark.resolve() if dark else None
+        self.flat = flat.resolve() if flat else None
+
         self.inpipe = work_dir / "in.fifo"
         self.outpipe = work_dir / "out.fifo"
         self.proc = None
         self.fd_in = None
         self.fd_out = None
         self.ls_active = False
+
+    def _findstar_cmd(self) -> str:
+        relax = "on" if self.relax else "off"
+        return f"setfindstar -sigma={self.sigma:.2f} -radius={self.radius} -roundness={self.roundness:.2f} -relax={relax}"
+
+    def _start_ls_cmd(self) -> str:
+        parts = ["start_ls"]
+        if self.dark:
+            parts.append(f"-dark={self.dark}")
+        if self.flat:
+            parts.append(f"-flat={self.flat}")
+        if self.rotate:
+            parts.append("-rotate")
+        if self.bits32:
+            parts.append("-32bits")
+        return " ".join(parts)
 
     def start(self):
         self.stop()
@@ -72,16 +121,27 @@ class SirilPipe:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        if "ready" not in self._read_until(("ready\n",), timeout=15.0):
+        if "ready" not in self._read_until(("ready\n",), timeout=15.0).lower():
             raise RuntimeError("siril-cli failed to start")
-        self.send(f"setfindstar -sigma={self.sigma:.2f} -radius=4 -roundness=0.4", timeout=10.0)
+        self.send(self._findstar_cmd(), timeout=10.0)
         self._start_ls()
 
-    def _read_until(self, markers, timeout=45.0) -> str:
+    def _drain_pending(self):
+        while True:
+            try:
+                if not os.read(self.fd_out, 65536):
+                    break
+            except BlockingIOError:
+                break
+
+    def _read_until(self, markers_lower, timeout=30.0, idle_timeout=8.0) -> str:
         buf = ""
-        end = time.monotonic() + timeout
+        low = ""
+        now = time.monotonic()
+        end = now + timeout
+        last_activity = now
         while time.monotonic() < end:
-            r, _, _ = select.select([self.fd_out], [], [], 0.2)
+            r, _, _ = select.select([self.fd_out], [], [], 0.15)
             if r:
                 try:
                     chunk = os.read(self.fd_out, 65536).decode("utf-8", "ignore")
@@ -90,78 +150,67 @@ class SirilPipe:
                 if not chunk:
                     break
                 buf += chunk
-                if any(m in buf for m in markers):
-                    time.sleep(0.05)
+                low += chunk.lower()
+                last_activity = time.monotonic()
+                if any(m in low for m in markers_lower):
+                    time.sleep(0.04)
                     while True:
                         try:
                             more = os.read(self.fd_out, 65536).decode("utf-8", "ignore")
                             if not more:
                                 break
                             buf += more
+                            low += more.lower()
                         except BlockingIOError:
                             break
                     break
+            elif buf and (time.monotonic() - last_activity) > idle_timeout:
+                break
         return buf
 
-    def send(self, cmd: str, timeout=30.0) -> str:
+    def send(self, cmd: str, timeout=20.0) -> str:
+        self._drain_pending()
         os.write(self.fd_in, (cmd.strip() + "\n").encode("utf-8"))
         return self._read_until(("status: success", "status: error", "status: exit"), timeout=timeout)
 
     def _start_ls(self):
-        self.send("start_ls -rotate" if self.rotate else "start_ls", timeout=15.0)
+        self.send(self._start_ls_cmd(), timeout=15.0)
         self.ls_active = True
 
-    def reset(self):
+    def reset(self, keep: Path = None):
         if self.ls_active:
-            self.send("stop_ls", timeout=15.0)
+            self.send("stop_ls", timeout=10.0)
             self.ls_active = False
+        keep_name = keep.name if keep else None
         for pat in ("*.fit", "*.fits", "*.seq", "*.txt"):
             for f in self.work_dir.glob(pat):
-                f.unlink(missing_ok=True)
-        self.send(f"setfindstar -sigma={self.sigma:.2f} -radius=4 -roundness=0.4", timeout=10.0)
+                if f.name != keep_name:
+                    f.unlink(missing_ok=True)
+        self.send(self._findstar_cmd(), timeout=10.0)
         self._start_ls()
 
-    def _prepare_fits(self, frame_path: Path) -> Path:
-        tag = f"in_{int(time.time() * 1000)}_{frame_path.stem}.fit"
-        dst = self.work_dir / tag
-        if frame_path.suffix.lower() in FITS_EXTS:
-            dst.unlink(missing_ok=True)
-            os.symlink(frame_path.resolve(), dst)
-            return dst
-        # Convert DSLR RAW (.nef etc.) to fast 16-bit RGB FITS (siril-cli livestack requires FITS)
-        res = subprocess.run(
-            [str(RENDER_BIN), "--raw2fits", str(frame_path), str(dst)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"raw2fits failed: {res.stderr.strip()}")
-        return dst
-
-    def livestack(self, frame_path: Path, prepared_fits: Path = None):
-        fits_in = prepared_fits or self._prepare_fits(frame_path)
-        os.write(self.fd_in, f"livestack {fits_in.name}\n".encode("utf-8"))
-        out = self._read_until(
-            (
-                "log: Waiting for second image",
-                "log: Time to process the last image for live stacking:",
-                "log: Execution time:",
-                "log: Failed to open",
-                "log: Stacking failed",
-                "log: Registration failed",
-                "log: Sequence processing failed",
-                "log: Aborted",
-            ),
-            timeout=45.0,
-        )
-        if "log: Sequence processing succeeded." in out and "log: Time to process the last image for live stacking:" not in out:
-            out += self._read_until(
-                ("log: Time to process the last image for live stacking:", "log: Stacking failed", "log: Aborted"),
-                timeout=45.0,
-            )
-
+    def livestack_fits(self, fits_path: Path):
+        """Feed an already-prepared FITS file inside work_dir to Siril livestack."""
+        self._drain_pending()
+        os.write(self.fd_in, f"livestack {fits_path.name}\n".encode("utf-8"))
+        out = self._read_until(self.DONE_MARKERS, timeout=30.0, idle_timeout=8.0)
         low = out.lower()
+        if (
+            "log: sequence processing succeeded." in low
+            and "log: time to process the last image for live stacking:" not in low
+        ):
+            more = self._read_until(
+                (
+                    "log: time to process the last image for live stacking:",
+                    "log: stacking failed",
+                    "log: aborted",
+                ),
+                timeout=30.0,
+                idle_timeout=8.0,
+            )
+            out += more
+            low += more.lower()
+
         ok_marker = (
             "log: waiting for second image" in low
             or "log: time to process the last image for live stacking:" in low
@@ -177,7 +226,7 @@ class SirilPipe:
         live_fits = self.work_dir / "live_stack_00001.fit"
         if not live_fits.exists():
             failed = True
-        return (not failed), stars, fwhm, fits_in
+        return (not failed), stars, fwhm
 
     def stop(self):
         if self.proc is not None:
@@ -202,8 +251,9 @@ class SirilPipe:
 class MpvViewer:
     """Opens an mpv window immediately and reloads images cleanly over JSON IPC."""
 
-    def __init__(self, work_dir: Path):
+    def __init__(self, work_dir: Path, show_osd: bool = True):
         self.work_dir = work_dir
+        self.show_osd = show_osd
         self.sock_path = work_dir / "mpv.sock"
         self.proc = None
         self.toggle = 0
@@ -229,7 +279,8 @@ class MpvViewer:
             if self.sock_path.exists():
                 break
             time.sleep(0.1)
-        self._send(["show-text", initial_msg, 10000])
+        if self.show_osd:
+            self._send(["show-text", initial_msg, 10000])
 
     def _send(self, cmd):
         if not self.sock_path.exists():
@@ -249,12 +300,11 @@ class MpvViewer:
             return
         if self.proc is None or self.proc.poll() is not None:
             self.start()
-        # Alternate filenames so mpv never skips reloading an identical path
         self.toggle ^= 1
         slot = self.work_dir / f"display_{self.toggle}.jpg"
         shutil.copy2(jpg_path, slot)
         self._send(["loadfile", str(slot), "replace"])
-        if osd_text:
+        if self.show_osd and osd_text:
             self._send(["show-text", osd_text, 6000])
 
     def close(self):
@@ -291,17 +341,40 @@ def wait_stable(path: Path, timeout: float = 10.0) -> bool:
         else:
             stable = 0
         last_sz = sz
-        time.sleep(0.15)
+        time.sleep(0.10)
     return path.exists() and path.stat().st_size > 10000
 
 
-def render_preview(src: Path, dst: Path, width: int, target_bg: float, shadow_clip: float) -> bool:
-    res = subprocess.run(
-        [str(RENDER_BIN), str(src), str(dst), str(width), f"{target_bg:.3f}", f"{shadow_clip:.2f}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: float,
+                  full_res: bool, linked: bool):
+    """Single-pass decode: prepares FITS inside work_dir + stretched candidate JPEG."""
+    tag = f"in_{int(time.time() * 1000)}_{src.stem}"
+    out_fit = work_dir / f"{tag}.fit"
+    out_jpg = work_dir / "candidate.jpg"
+    is_fits = src.suffix.lower() in FITS_EXTS
+    if is_fits:
+        out_fit.unlink(missing_ok=True)
+        os.symlink(src.resolve(), out_fit)
+
+    cmd = [str(RENDER_BIN), "--prepare"]
+    if full_res:
+        cmd.append("--full-res")
+    if linked:
+        cmd.append("--linked")
+    cmd += [str(src), str(out_fit), str(out_jpg), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        print(f"[prepare] error: {res.stderr.strip()}", flush=True)
+        return None, None
+    return out_fit, out_jpg
+
+
+def render_fits_jpg(src_fits: Path, dst_jpg: Path, width: int, stretch: float, clip: float, linked: bool) -> bool:
+    cmd = [str(RENDER_BIN)]
+    if linked:
+        cmd.append("--linked")
+    cmd += [str(src_fits), str(dst_jpg), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         print(f"[render] error: {res.stderr.strip()}", flush=True)
         return False
@@ -309,17 +382,40 @@ def render_preview(src: Path, dst: Path, width: int, target_bg: float, shadow_cl
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Watch a folder and auto-resetting live-stack with Siril.")
+    ap = argparse.ArgumentParser(
+        description="Watch a folder and auto-resetting live-stack incoming images with Siril + mpv.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
     ap.add_argument("dir", nargs="?", default=str(Path.home() / "Documents/astro/stream"),
-                    help="Folder to watch (default: ~/Documents/astro/stream)")
-    ap.add_argument("--sigma", type=float, default=3.5, help="Siril star-finder sigma (default: 3.5)")
-    ap.add_argument("--width", type=int, default=1920, help="Preview JPEG width (default: 1920)")
-    ap.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (default: 0.20)")
-    ap.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (default: -2.8)")
-    ap.add_argument("--shift-only", action="store_true", help="Disable rotation alignment (EQ mount only)")
-    ap.add_argument("--save-min", type=int, default=3, help="Auto-save old stack on reset if >= N frames (0=off)")
-    ap.add_argument("--existing", action="store_true", help="Also process images already in the folder")
-    ap.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.jpg on disk")
+                    help="Folder to watch for incoming .nef/.fit images")
+
+    g_siril = ap.add_argument_group("Siril stacking")
+    g_siril.add_argument("--dark", type=Path, default=None, help="Master dark FITS file for live calibration")
+    g_siril.add_argument("--flat", type=Path, default=None, help="Master flat FITS file for live calibration")
+    g_siril.add_argument("--shift-only", action="store_true", help="Shift-only alignment (faster on EQ mount)")
+    g_siril.add_argument("--32bits", dest="bits32", action="store_true", help="Use 32-bit float stacking instead of 16-bit")
+    g_siril.add_argument("--full-res", action="store_true", help="Full 36 MP RAW decode instead of fast 2x2 binned 9 MP")
+
+    g_star = ap.add_argument_group("Star detection")
+    g_star.add_argument("--sigma", type=float, default=3.5, help="Star detection threshold above noise")
+    g_star.add_argument("--radius", type=int, default=4, help="Star PSF search radius in pixels")
+    g_star.add_argument("--roundness", type=float, default=0.4, help="Minimum star roundness (0.0-0.95)")
+    g_star.add_argument("--relax", action="store_true", help="Relax star-shape checks (setfindstar -relax=on)")
+
+    g_flow = ap.add_argument_group("Reset & file handling")
+    g_flow.add_argument("--max-misses", type=int, default=1, help="Consecutive unmatched frames before resetting to latest")
+    g_flow.add_argument("--max-frames", type=int, default=0, help="Auto-save and reset stack after N frames (0=unlimited)")
+    g_flow.add_argument("--save-min", type=int, default=3, help="Auto-save previous stack on reset if >= N frames (0=off)")
+    g_flow.add_argument("--rolling", type=int, default=0, help="Keep only the newest N raw files in watch folder (0=keep all)")
+    g_flow.add_argument("--existing", action="store_true", help="Process images already present in the folder on startup")
+
+    g_view = ap.add_argument_group("Stretch & viewer")
+    g_view.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (0.05-0.50)")
+    g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
+    g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
+    g_view.add_argument("--width", type=int, default=1920, help="Preview JPEG width in pixels")
+    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status text in mpv")
+    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.jpg on disk")
     args = ap.parse_args()
 
     watch_dir = Path(args.dir).expanduser().resolve()
@@ -329,8 +425,18 @@ def main():
     work_dir = Path(tempfile.mkdtemp(prefix="livestack_"))
     live_fits = work_dir / "live_stack_00001.fit"
 
-    siril = SirilPipe(work_dir, sigma=args.sigma, rotate=(not args.shift_only))
-    viewer = None if args.no_view else MpvViewer(work_dir)
+    siril = SirilPipe(
+        work_dir,
+        sigma=args.sigma,
+        radius=args.radius,
+        roundness=args.roundness,
+        relax=args.relax,
+        rotate=(not args.shift_only),
+        bits32=args.bits32,
+        dark=args.dark,
+        flat=args.flat,
+    )
+    viewer = None if args.no_view else MpvViewer(work_dir, show_osd=(not args.no_osd))
     running = True
 
     def on_sig(sig, frame):
@@ -343,16 +449,24 @@ def main():
     existing = list_inputs(watch_dir)
     seen = set() if args.existing else {p.name for p in existing}
     stack_count = 0
+    miss_streak = 0
 
-    def maybe_save():
+    def maybe_save(tag="stack"):
         if args.save_min > 0 and stack_count >= args.save_min and live_fits.exists():
             saved_dir.mkdir(parents=True, exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out = saved_dir / f"stack_{ts}_{stack_count}f.fit"
+            out = saved_dir / f"{tag}_{ts}_{stack_count}f.fit"
             shutil.copy2(live_fits, out)
             if live_jpg.exists():
                 shutil.copy2(live_jpg, out.with_suffix(".jpg"))
-            print(f"[{datetime.now():%H:%M:%S}] Saved previous stack -> {out}", flush=True)
+            print(f"[{datetime.now():%H:%M:%S}] Saved stack -> {out}", flush=True)
+
+    def prune_rolling():
+        if args.rolling <= 0:
+            return
+        files = list_inputs(watch_dir)
+        for old in files[:-args.rolling]:
+            old.unlink(missing_ok=True)
 
     print(f"Starting headless Siril... watching {watch_dir}", flush=True)
     siril.start()
@@ -365,56 +479,83 @@ def main():
     try:
         while running:
             unseen = [p for p in list_inputs(watch_dir) if p.name not in seen]
-            if unseen:
-                # If multiple files arrived while busy (unless replaying --existing), jump to latest
-                if not args.existing and len(unseen) > 1:
-                    for skipped in unseen[:-1]:
-                        seen.add(skipped.name)
-                    latest = unseen[-1]
+            if not unseen:
+                time.sleep(0.15)
+                continue
+
+            if not args.existing and len(unseen) > 1:
+                for skipped in unseen[:-1]:
+                    seen.add(skipped.name)
+                latest = unseen[-1]
+            else:
+                latest = unseen[0]
+            seen.add(latest.name)
+
+            if not wait_stable(latest):
+                continue
+
+            t0 = time.monotonic()
+            now = datetime.now().strftime("%H:%M:%S")
+
+            # Single-pass RAW -> FITS + candidate preview JPEG
+            fits_in, cand_jpg = prepare_frame(
+                latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked
+            )
+            if fits_in is None:
+                continue
+
+            # If we've hit --max-frames, save and start fresh with this frame
+            if args.max_frames > 0 and stack_count >= args.max_frames:
+                maybe_save("max")
+                siril.reset(keep=fits_in)
+                stack_count = 0
+                miss_streak = 0
+
+            ok, stars, fwhm = siril.livestack_fits(fits_in)
+
+            if ok:
+                miss_streak = 0
+                stack_count += 1
+                if stack_count == 1:
+                    # Frame #1 is identical to cand_jpg — zero extra render needed!
+                    shutil.copy2(cand_jpg, live_jpg)
                 else:
-                    latest = unseen[0]
-                seen.add(latest.name)
-
-                if not wait_stable(latest):
-                    continue
-
-                t0 = time.monotonic()
-                now = datetime.now().strftime("%H:%M:%S")
-                ok, stars, fwhm, _fits = siril.livestack(latest)
-
-                if ok:
-                    stack_count += 1
-                    render_preview(live_fits, live_jpg, args.width, args.stretch, args.clip)
-                    extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
-                    osd = f"STACKED: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
-                    if viewer:
-                        viewer.show(live_jpg, osd)
-                    print(f"[{now}] {latest.name} -> {osd} ({time.monotonic()-t0:.2f}s)", flush=True)
+                    render_fits_jpg(live_fits, live_jpg, args.width, args.stretch, args.clip, args.linked)
+                extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
+                osd = f"STACKED: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
+                if viewer:
+                    viewer.show(live_jpg, osd)
+                print(f"[{now}] {latest.name} -> {osd} ({time.monotonic()-t0:.2f}s)", flush=True)
+            else:
+                miss_streak += 1
+                if miss_streak < max(1, args.max_misses) and stack_count > 0:
+                    print(f"[{now}] {latest.name} -> SKIPPED (miss {miss_streak}/{args.max_misses}, keeping {stack_count}f stack)", flush=True)
                 else:
-                    maybe_save()
+                    # IMMEDIATELY push cand_jpg to mpv BEFORE resetting Siril — zero UI wait!
                     prev = stack_count
-                    siril.reset()
+                    shutil.copy2(cand_jpg, live_jpg)
+                    if viewer:
+                        viewer.show(live_jpg, f"NEW ANGLE · 1 frame ({latest.name})")
+                    ui_dt = time.monotonic() - t0
+
+                    maybe_save("auto")
+                    miss_streak = 0
+                    siril.reset(keep=fits_in)
                     stack_count = 0
-                    ok2, stars2, fwhm2, _fits2 = siril.livestack(latest)
+
+                    # Seed Siril with the ALREADY-CONVERTED FITS (no second RAW decode!)
+                    ok2, _, _ = siril.livestack_fits(fits_in)
                     if ok2:
                         stack_count = 1
-                        render_preview(live_fits, live_jpg, args.width, args.stretch, args.clip)
-                        osd = f"RESET (new angle) · 1 frame"
-                        if viewer:
-                            viewer.show(live_jpg, osd)
-                        print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1 frame, {time.monotonic()-t0:.2f}s)", flush=True)
+                        print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1f | UI {ui_dt:.2f}s, total {time.monotonic()-t0:.2f}s)", flush=True)
                     else:
                         siril.reset()
-                        render_preview(latest, live_jpg, args.width, args.stretch, args.clip)
-                        osd = f"LIVE RAW · {latest.name}"
-                        if viewer:
-                            viewer.show(live_jpg, osd)
-                        print(f"[{now}] {latest.name} -> RAW (no star match, showing latest, {time.monotonic()-t0:.2f}s)", flush=True)
-            else:
-                time.sleep(0.25)
+                        print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s)", flush=True)
+
+            prune_rolling()
     finally:
         print("\nStopping...", flush=True)
-        maybe_save()
+        maybe_save("final")
         if viewer:
             viewer.close()
         siril.stop()

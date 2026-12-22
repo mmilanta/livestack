@@ -29,7 +29,6 @@ static inline float mtf(float x, float m) {
     return ((m - 1.0f) * x) / (((2.0f * m - 1.0f) * x) - m);
 }
 
-// Compute robust median and MAD on a subsampled channel
 static void compute_stats(const float *plane, size_t n, float &med_out, float &mad_out) {
     const size_t max_samples = 65536;
     size_t step = std::max<size_t>(1, n / max_samples);
@@ -69,8 +68,7 @@ struct ImageData {
     int w = 0;
     int h = 0;
     int c = 0; // 1 or 3
-    // Planar float normalized to [0, 1]
-    std::vector<float> planes[3];
+    std::vector<float> planes[3]; // Top-down planar float in [0, 1]
 };
 
 static bool load_fits(const std::string &path, ImageData &img) {
@@ -94,7 +92,6 @@ static bool load_fits(const std::string &path, ImageData &img) {
     img.c = (naxis >= 3 && naxes[2] >= 3) ? 3 : 1;
     size_t npix = (size_t)img.w * img.h;
 
-    // Siril stores 16-bit FITS as [0..65535] (unsigned via BZERO=32768) and 32-bit float FITS as [0..1]
     float scale = 1.0f;
     if (bitpix == 16) scale = 1.0f / 65535.0f;
     else if (bitpix == 8) scale = 1.0f / 255.0f;
@@ -116,7 +113,6 @@ static bool load_fits(const std::string &path, ImageData &img) {
         }
     }
 
-    // Check max value for float FITS that might be in [0..65535] range
     if (bitpix < 0) {
         float maxv = 0.0f;
         size_t step = std::max<size_t>(1, npix / 16384);
@@ -134,7 +130,7 @@ static bool load_fits(const std::string &path, ImageData &img) {
         }
     }
 
-    // FITS from Siril is bottom-up; flip vertically to top-down for display
+    // FITS is bottom-up -> flip vertically to top-down
     for (int ch = 0; ch < img.c; ++ch) {
         for (int y = 0; y < img.h / 2; ++y) {
             float *row1 = img.planes[ch].data() + (size_t)y * img.w;
@@ -147,13 +143,13 @@ static bool load_fits(const std::string &path, ImageData &img) {
     return true;
 }
 
-static bool load_raw(const std::string &path, ImageData &img) {
+static bool load_raw(const std::string &path, ImageData &img, bool full_res) {
     LibRaw raw;
-    raw.imgdata.params.half_size = 1;       // Fast 2x2 debayer (3690x2464 for D810)
+    raw.imgdata.params.half_size = full_res ? 0 : 1;
     raw.imgdata.params.use_camera_wb = 1;
     raw.imgdata.params.output_bps = 16;
     raw.imgdata.params.no_auto_bright = 1;
-    raw.imgdata.params.gamm[0] = 1.0;       // Linear so MTF AutoStretch matches Siril
+    raw.imgdata.params.gamm[0] = 1.0;
     raw.imgdata.params.gamm[1] = 1.0;
 
     if (raw.open_file(path.c_str()) != LIBRAW_SUCCESS) return false;
@@ -186,6 +182,44 @@ static bool load_raw(const std::string &path, ImageData &img) {
     return true;
 }
 
+static bool write_fits_rgb16(const std::string &path, const ImageData &img) {
+    std::string spec = "!" + path;
+    fitsfile *fptr = nullptr;
+    int status = 0;
+    if (fits_create_file(&fptr, spec.c_str(), &status)) {
+        fits_report_error(stderr, status);
+        return false;
+    }
+    long naxes[3] = {img.w, img.h, img.c};
+    int naxis = (img.c == 3) ? 3 : 2;
+    if (fits_create_img(fptr, USHORT_IMG, naxis, naxes, &status)) {
+        fits_report_error(stderr, status);
+        fits_close_file(fptr, &status);
+        return false;
+    }
+    size_t npix = (size_t)img.w * img.h;
+    std::vector<uint16_t> buf(npix);
+    for (int ch = 0; ch < img.c; ++ch) {
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < img.h; ++y) {
+            const float *src_row = img.planes[ch].data() + (size_t)(img.h - 1 - y) * img.w;
+            uint16_t *dst_row = buf.data() + (size_t)y * img.w;
+            for (int x = 0; x < img.w; ++x) {
+                float v = std::clamp(src_row[x], 0.0f, 1.0f);
+                dst_row[x] = (uint16_t)(v * 65535.0f + 0.5f);
+            }
+        }
+        long fpixel[3] = {1, 1, ch + 1};
+        if (fits_write_pix(fptr, TUSHORT, fpixel, (long long)npix, buf.data(), &status)) {
+            fits_report_error(stderr, status);
+            fits_close_file(fptr, &status);
+            return false;
+        }
+    }
+    fits_close_file(fptr, &status);
+    return status == 0;
+}
+
 static bool write_jpeg(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h, int quality) {
     std::string tmp = path + ".tmp";
     FILE *fp = std::fopen(tmp.c_str(), "wb");
@@ -216,87 +250,8 @@ static bool write_jpeg(const std::string &path, const std::vector<unsigned char>
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
-static bool write_fits_rgb16(const std::string &path, const ImageData &img) {
-    std::string spec = "!" + path; // '!' tells cfitsio to overwrite if exists
-    fitsfile *fptr = nullptr;
-    int status = 0;
-    if (fits_create_file(&fptr, spec.c_str(), &status)) {
-        fits_report_error(stderr, status);
-        return false;
-    }
-    long naxes[3] = {img.w, img.h, img.c};
-    int naxis = (img.c == 3) ? 3 : 2;
-    if (fits_create_img(fptr, USHORT_IMG, naxis, naxes, &status)) {
-        fits_report_error(stderr, status);
-        fits_close_file(fptr, &status);
-        return false;
-    }
-    size_t npix = (size_t)img.w * img.h;
-    std::vector<uint16_t> buf(npix);
-    for (int ch = 0; ch < img.c; ++ch) {
-        // Store bottom-up (standard Siril FITS orientation)
-        #pragma omp parallel for schedule(static)
-        for (int y = 0; y < img.h; ++y) {
-            const float *src_row = img.planes[ch].data() + (size_t)(img.h - 1 - y) * img.w;
-            uint16_t *dst_row = buf.data() + (size_t)y * img.w;
-            for (int x = 0; x < img.w; ++x) {
-                float v = std::clamp(src_row[x], 0.0f, 1.0f);
-                dst_row[x] = (uint16_t)(v * 65535.0f + 0.5f);
-            }
-        }
-        long fpixel[3] = {1, 1, ch + 1};
-        if (fits_write_pix(fptr, TUSHORT, fpixel, (long long)npix, buf.data(), &status)) {
-            fits_report_error(stderr, status);
-            fits_close_file(fptr, &status);
-            return false;
-        }
-    }
-    fits_close_file(fptr, &status);
-    return status == 0;
-}
-
-int main(int argc, char **argv) {
-    if (argc >= 4 && std::string(argv[1]) == "--raw2fits") {
-        ImageData img;
-        if (!load_raw(argv[2], img)) {
-            std::fprintf(stderr, "Failed to decode RAW: %s\n", argv[2]);
-            return 2;
-        }
-        if (!write_fits_rgb16(argv[3], img)) {
-            std::fprintf(stderr, "Failed to write FITS: %s\n", argv[3]);
-            return 3;
-        }
-        return 0;
-    }
-
-    if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s [--raw2fits <in.nef> <out.fit>] | <input.fit|input.nef> <output.jpg> [max_width=1920] [target_bg=0.20] [shadow_clip=-2.8]\n", argv[0]);
-        return 1;
-    }
-
-    std::string inpath = argv[1];
-    std::string outpath = argv[2];
-    int max_w = (argc >= 4) ? std::atoi(argv[3]) : 1920;
-    float target_bg = (argc >= 5) ? std::strtof(argv[4], nullptr) : 0.20f;
-    float shadow_clip = (argc >= 6) ? std::strtof(argv[5], nullptr) : -2.8f;
-
-    if (max_w < 320) max_w = 320;
-    if (target_bg < 0.02f) target_bg = 0.02f;
-    if (target_bg > 0.75f) target_bg = 0.75f;
-
-    ImageData img;
-    bool ok = false;
-    if (ends_with_ci(inpath, ".fit") || ends_with_ci(inpath, ".fits") || ends_with_ci(inpath, ".fts")) {
-        ok = load_fits(inpath, img);
-    } else {
-        ok = load_raw(inpath, img);
-    }
-    if (!ok || img.w <= 0 || img.h <= 0) {
-        std::fprintf(stderr, "Failed to load image: %s\n", inpath.c_str());
-        return 2;
-    }
-
-    // Downsample first (box average) so MTF stretch and JPEG encoding are super fast
+static bool render_stretched_jpg(const ImageData &img, const std::string &outpath,
+                                 int max_w, float target_bg, float shadow_clip, bool linked) {
     int out_w = img.w;
     int out_h = img.h;
     int bin = 1;
@@ -309,10 +264,10 @@ int main(int argc, char **argv) {
     size_t out_n = (size_t)out_w * out_h;
     std::vector<float> ds[3];
     for (int ch = 0; ch < img.c; ++ch) {
-        ds[ch].resize(out_n);
         if (bin == 1) {
-            ds[ch] = std::move(img.planes[ch]);
+            ds[ch] = img.planes[ch];
         } else {
+            ds[ch].resize(out_n);
             const float inv_area = 1.0f / (float)(bin * bin);
             #pragma omp parallel for schedule(static)
             for (int y = 0; y < out_h; ++y) {
@@ -328,20 +283,29 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Compute Siril-style unlinked per-channel MTF AutoStretch (neutralizes background color cast!)
     float shadows[3] = {0, 0, 0};
     float midtones[3] = {0.5f, 0.5f, 0.5f};
-    for (int ch = 0; ch < img.c; ++ch) {
+    if (linked && img.c == 3) {
+        // Use green channel stats across all 3 channels to preserve natural color balance
         float med = 0.0f, mad = 0.0f;
-        compute_stats(ds[ch].data(), out_n, med, mad);
+        compute_stats(ds[1].data(), out_n, med, mad);
         float s = std::max(0.0f, med + shadow_clip * mad);
-        float norm_med = (med - s) / std::max(1e-6f, 1.0f - s);
-        norm_med = std::clamp(norm_med, 1e-5f, 0.9999f);
-        // Solve mtf(norm_med, m) = target_bg  =>  m = mtf(target_bg, norm_med)
-        float m = mtf(norm_med, target_bg);
-        m = std::clamp(m, 1e-5f, 0.9999f);
-        shadows[ch] = s;
-        midtones[ch] = m;
+        float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
+        float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
+        for (int ch = 0; ch < 3; ++ch) {
+            shadows[ch] = s;
+            midtones[ch] = m;
+        }
+    } else {
+        for (int ch = 0; ch < img.c; ++ch) {
+            float med = 0.0f, mad = 0.0f;
+            compute_stats(ds[ch].data(), out_n, med, mad);
+            float s = std::max(0.0f, med + shadow_clip * mad);
+            float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
+            float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
+            shadows[ch] = s;
+            midtones[ch] = m;
+        }
     }
 
     std::vector<unsigned char> rgb(out_n * 3);
@@ -352,8 +316,7 @@ int main(int argc, char **argv) {
                 float s = shadows[ch];
                 float v = (ds[ch][i] - s) / std::max(1e-6f, 1.0f - s);
                 v = mtf(v, midtones[ch]);
-                int iv = (int)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
-                rgb[i * 3 + ch] = (unsigned char)iv;
+                rgb[i * 3 + ch] = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
             }
         } else {
             float s = shadows[0];
@@ -366,10 +329,71 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!write_jpeg(outpath, rgb, out_w, out_h, 88)) {
-        std::fprintf(stderr, "Failed to write JPEG: %s\n", outpath.c_str());
-        return 3;
+    return write_jpeg(outpath, rgb, out_w, out_h, 88);
+}
+
+int main(int argc, char **argv) {
+    bool full_res = false;
+    bool linked = false;
+    std::string mode = "jpg";
+    std::vector<std::string> pos;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--raw2fits") mode = "raw2fits";
+        else if (a == "--prepare") mode = "prepare"; // input -> out.fit + out.jpg in one pass
+        else if (a == "--full-res") full_res = true;
+        else if (a == "--linked") linked = true;
+        else pos.push_back(a);
     }
 
+    if (mode == "raw2fits") {
+        if (pos.size() < 2) {
+            std::fprintf(stderr, "Usage: %s --raw2fits [--full-res] <in.nef> <out.fit>\n", argv[0]);
+            return 1;
+        }
+        ImageData img;
+        if (!load_raw(pos[0], img, full_res)) return 2;
+        if (!write_fits_rgb16(pos[1], img)) return 3;
+        return 0;
+    }
+
+    if (mode == "prepare") {
+        if (pos.size() < 3) {
+            std::fprintf(stderr, "Usage: %s --prepare [--full-res] [--linked] <in.nef|in.fit> <out.fit> <out.jpg> [max_w] [target_bg] [clip]\n", argv[0]);
+            return 1;
+        }
+        int max_w = (pos.size() >= 4) ? std::atoi(pos[3].c_str()) : 1920;
+        float target_bg = (pos.size() >= 5) ? std::strtof(pos[4].c_str(), nullptr) : 0.20f;
+        float shadow_clip = (pos.size() >= 6) ? std::strtof(pos[5].c_str(), nullptr) : -2.8f;
+        bool is_fits = ends_with_ci(pos[0], ".fit") || ends_with_ci(pos[0], ".fits") || ends_with_ci(pos[0], ".fts");
+        ImageData img;
+        bool ok = is_fits ? load_fits(pos[0], img) : load_raw(pos[0], img, full_res);
+        if (!ok) return 2;
+        if (!is_fits && !write_fits_rgb16(pos[1], img)) return 3;
+        if (!render_stretched_jpg(img, pos[2], max_w, target_bg, shadow_clip, linked)) return 4;
+        return 0;
+    }
+
+    if (pos.size() < 2) {
+        std::fprintf(stderr, "Usage: %s [--linked] [--full-res] <input.fit|input.nef> <output.jpg> [max_width=1920] [target_bg=0.20] [shadow_clip=-2.8]\n", argv[0]);
+        return 1;
+    }
+
+    int max_w = (pos.size() >= 3) ? std::atoi(pos[2].c_str()) : 1920;
+    float target_bg = (pos.size() >= 4) ? std::strtof(pos[3].c_str(), nullptr) : 0.20f;
+    float shadow_clip = (pos.size() >= 5) ? std::strtof(pos[4].c_str(), nullptr) : -2.8f;
+
+    ImageData img;
+    bool is_fits = ends_with_ci(pos[0], ".fit") || ends_with_ci(pos[0], ".fits") || ends_with_ci(pos[0], ".fts");
+    bool ok = is_fits ? load_fits(pos[0], img) : load_raw(pos[0], img, full_res);
+    if (!ok || img.w <= 0 || img.h <= 0) {
+        std::fprintf(stderr, "Failed to load image: %s\n", pos[0].c_str());
+        return 2;
+    }
+    if (!render_stretched_jpg(img, pos[1], max_w, target_bg, shadow_clip, linked)) {
+        std::fprintf(stderr, "Failed to write JPEG: %s\n", pos[1].c_str());
+        return 3;
+    }
     return 0;
 }
