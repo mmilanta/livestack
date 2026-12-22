@@ -177,6 +177,21 @@ class SirilPipe:
         self.send(self._start_ls_cmd(), timeout=15.0)
         self.ls_active = True
 
+    def prune_temp_fits(self, keep: Path = None):
+        """Delete finished per-frame/registered FITS so /tmp stays constant (~450 MB) forever."""
+        live1 = self.work_dir / "live_stack_00001.fit"
+        live1_target = live1.resolve() if live1.exists() else None
+        keep_name = keep.name if keep else None
+        for p in list(self.work_dir.glob("*.fit")):
+            if p.name == "live_stack_00001.fit" or p.name == keep_name:
+                continue
+            try:
+                if live1_target and p.resolve() == live1_target:
+                    continue
+            except OSError:
+                pass
+            p.unlink(missing_ok=True)
+
     def reset(self, keep: Path = None):
         if self.ls_active:
             self.send("stop_ls", timeout=10.0)
@@ -613,6 +628,7 @@ def main():
                     shutil.copy2(cand_jpg, live_jpg)
                 else:
                     render_fits_jpg(live_fits, live_jpg, args.width, args.stretch, args.clip, args.linked)
+                siril.prune_temp_fits()
                 proc_s = time.monotonic() - t0
                 sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                 extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
@@ -630,6 +646,7 @@ def main():
             else:
                 miss_streak += 1
                 if miss_streak < max(1, args.max_misses) and stack_count > 0:
+                    siril.prune_temp_fits()
                     proc_s = time.monotonic() - t0
                     sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                     if viewer:
@@ -668,6 +685,7 @@ def main():
                     sub_tot, is_slow_tot = timing_status(total_s, frame_mtime, dropped_now)
                     if ok2:
                         stack_count = 1
+                        siril.prune_temp_fits()
                         if viewer and is_slow_tot != is_slow_ui:
                             viewer.set_overlay(
                                 f"NEW ANGLE · 1 frame ({latest.name})",
