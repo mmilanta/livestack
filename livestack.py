@@ -249,7 +249,16 @@ class SirilPipe:
 
 
 class MpvViewer:
-    """Opens an mpv window immediately and reloads images cleanly over JSON IPC."""
+    """Opens an mpv window immediately and reloads images cleanly over JSON IPC
+    with a persistent top-left status overlay (never fades out)."""
+
+    # ASS colors are BGR (&HBBGGRR&)
+    COLORS = {
+        "waiting": "&H9999DD&",
+        "stacking": "&H77DD66&",  # crisp green when stacking >= 2
+        "single": "&H55AAFF&",    # amber for 1 frame / reset
+        "raw": "&H5555FF&",       # red for unaligned raw fallback
+    }
 
     def __init__(self, work_dir: Path, show_osd: bool = True):
         self.work_dir = work_dir
@@ -263,13 +272,11 @@ class MpvViewer:
         self.proc = subprocess.Popen(
             [
                 "mpv",
-                "--title=Live Stack",
+                "--title=Live Stack — Waiting",
                 "--force-window=yes",
                 "--idle=yes",
                 "--keep-open=yes",
                 "--image-display-duration=inf",
-                "--osd-font-size=28",
-                "--osd-color=#FFFF5555",
                 f"--input-ipc-server={self.sock_path}",
             ],
             stdout=subprocess.DEVNULL,
@@ -279,8 +286,7 @@ class MpvViewer:
             if self.sock_path.exists():
                 break
             time.sleep(0.1)
-        if self.show_osd:
-            self._send(["show-text", initial_msg, 10000])
+        self.set_overlay(initial_msg, state="waiting", title="Live Stack — Waiting")
 
     def _send(self, cmd):
         if not self.sock_path.exists():
@@ -295,7 +301,23 @@ class MpvViewer:
         except OSError:
             return False
 
-    def show(self, jpg_path: Path, osd_text: str = ""):
+    def set_overlay(self, text: str, state: str = "stacking", title: str = None):
+        if title:
+            self._send(["set_property", "title", title])
+        if not self.show_osd:
+            return
+        color = self.COLORS.get(state, self.COLORS["stacking"])
+        # Escape ASS braces if any
+        safe = text.replace("{", "(").replace("}", ")")
+        ass = f"{{\\an7\\pos(18,14)\\fs26\\b1\\bord2\\shad1\\c{color}\\3c&H000000&}}{safe}"
+        self._send({
+            "name": "osd-overlay",
+            "id": 1,
+            "format": "ass-events",
+            "data": ass,
+        })
+
+    def show(self, jpg_path: Path, osd_text: str = "", state: str = "stacking", title: str = None):
         if not jpg_path.exists():
             return
         if self.proc is None or self.proc.poll() is not None:
@@ -304,8 +326,8 @@ class MpvViewer:
         slot = self.work_dir / f"display_{self.toggle}.jpg"
         shutil.copy2(jpg_path, slot)
         self._send(["loadfile", str(slot), "replace"])
-        if self.show_osd and osd_text:
-            self._send(["show-text", osd_text, 6000])
+        if osd_text:
+            self.set_overlay(osd_text, state=state, title=title or f"Live Stack · {osd_text}")
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -522,20 +544,36 @@ def main():
                 else:
                     render_fits_jpg(live_fits, live_jpg, args.width, args.stretch, args.clip, args.linked)
                 extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
-                osd = f"STACKED: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
+                osd = f"STACKING: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
                 if viewer:
-                    viewer.show(live_jpg, osd)
+                    viewer.show(
+                        live_jpg,
+                        osd,
+                        state=("stacking" if stack_count >= 2 else "single"),
+                        title=f"Live Stack ({stack_count}f)",
+                    )
                 print(f"[{now}] {latest.name} -> {osd} ({time.monotonic()-t0:.2f}s)", flush=True)
             else:
                 miss_streak += 1
                 if miss_streak < max(1, args.max_misses) and stack_count > 0:
+                    if viewer:
+                        viewer.set_overlay(
+                            f"STACKING: {stack_count} frames (skipped {miss_streak}/{args.max_misses})",
+                            state="single",
+                            title=f"Live Stack ({stack_count}f)",
+                        )
                     print(f"[{now}] {latest.name} -> SKIPPED (miss {miss_streak}/{args.max_misses}, keeping {stack_count}f stack)", flush=True)
                 else:
                     # IMMEDIATELY push cand_jpg to mpv BEFORE resetting Siril — zero UI wait!
                     prev = stack_count
                     shutil.copy2(cand_jpg, live_jpg)
                     if viewer:
-                        viewer.show(live_jpg, f"NEW ANGLE · 1 frame ({latest.name})")
+                        viewer.show(
+                            live_jpg,
+                            f"NEW ANGLE · 1 frame ({latest.name})",
+                            state="single",
+                            title="Live Stack (1f — reset)",
+                        )
                     ui_dt = time.monotonic() - t0
 
                     maybe_save("auto")
@@ -550,6 +588,12 @@ def main():
                         print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1f | UI {ui_dt:.2f}s, total {time.monotonic()-t0:.2f}s)", flush=True)
                     else:
                         siril.reset()
+                        if viewer:
+                            viewer.set_overlay(
+                                f"LIVE RAW · 0 stacked ({latest.name})",
+                                state="raw",
+                                title="Live Stack (raw)",
+                            )
                         print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s)", flush=True)
 
             prune_rolling()
