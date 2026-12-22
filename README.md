@@ -1,45 +1,36 @@
 # D810 LiveStack
 
-Auto-resetting night-vision live stacker for Nikon D810 (and other `gphoto2` DSLRs) on Linux, powered by headless **Siril** (`siril-cli -p`), **`gphoto2`**, and a fast native C++ FITS/RAW MTF AutoStretch renderer.
+Minimal auto-resetting live-stacking folder watcher powered by headless **Siril** (`siril-cli -p`), a fast C++ FITS/RAW AutoStretch renderer, and **`mpv`**.
 
-## How It Works
+Take pictures however you like (e.g. `gphoto2`), and point `livestack` at the folder:
 
-- **Hold still on a target:** Siril debayers, star-aligns (with rotation), and stacks every incoming `.nef` frame live (`STACKING · 1 → 2 → 3 → …`), smoothing noise and bringing out fainter stars.
-- **Move / pan to a new angle:** When a new frame fails to match the previous stack, any stack with ≥ 3 frames is automatically saved to `saved_stacks/`, Siril resets, and the viewer immediately displays the latest frame (`NEW ANGLE · 1 frame`, or `LIVE RAW` if still mid-pan).
+- **Camera stays still:** Siril aligns and stacks each incoming `.nef`/`.fit` image and pushes the updated image to `mpv` (and `live.jpg`).
+- **Camera moves / match fails:** Saves the previous stack (if ≥ 3 frames) to `saved_stacks/`, resets Siril onto the latest photo, and shows it immediately—so it behaves like a continuous live video stream that smooths out whenever you hold still.
 
 ## Dependencies (Arch / Omarchy)
 
-- `gphoto2`
-- `siril` (with `libraw` support)
-- `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
+`siril`, `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
 
-## Build & Run
+## Usage
 
 ```bash
 make
-./d810-livestack
+./livestack ~/Documents/astro/stream
 ```
 
-Then open **http://127.0.0.1:8765** in your browser and click **▶ Start Capture**.
-
-### CLI Options
-
+In another terminal, shoot into that folder with `gphoto2`:
 ```bash
-./d810-livestack \
-  --dir ~/Documents/astro/stream \
-  --port 8765 \
-  --sigma 3.5 \
-  --width 1920 \
-  --rolling 0
+gphoto2 --capture-image-and-download --frames 0 --interval 5 \
+  --filename ~/Documents/astro/stream/light_%04n.%C
 ```
 
-- `--dir`: Folder watched for incoming `.nef` / `.fit` frames (and where built-in `gphoto2` capture saves).
-- `--sigma`: Siril `setfindstar -sigma=` star-detection threshold (default `3.5`).
-- `--rolling N`: Keep only the latest `N` raw files in the watch folder (`0` = keep all).
+### Options
 
-### Viewer Controls
+- `--sigma 3.5` — Siril star-finder sigma threshold
+- `--stretch 0.20` — AutoStretch brightness (`0.08`–`0.40`)
+- `--clip -2.8` — Black-point shadow clip in sigmas
+- `--shift-only` — Faster shift-only registration (for equatorial mounts)
+- `--save-min 3` — Auto-save stacks with at least N frames on reset (`0` to disable)
+- `--no-view` — Only write `live.jpg` to disk without launching `mpv`
 
-- **Scroll:** Zoom · **Drag:** Pan · **Double-click / `F`:** Fit to screen
-- **`H`:** Toggle night-vision HUD on/off
-- **Stretch / Black / Sigma sliders:** Live MTF AutoStretch & star-detection tuning
-- **Reset Stack / Save Stack:** Manual reset or export to `<dir>/saved_stacks/`
+In `mpv`: `Alt` + `+`/`-` to zoom, `Alt` + arrows to pan, `q` to close.
