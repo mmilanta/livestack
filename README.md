@@ -1,36 +1,199 @@
 # D810 LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher powered by headless **Siril** (`siril-cli -p`), a single-pass C++ FITS/RAW AutoStretch renderer, and **`mpv`**.
+Minimal, low-latency auto-resetting live-stacking folder watcher for Nikon D810 (and other `gphoto2` DSLRs), powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and **`mpv`**.
 
-Take pictures however you like (e.g. `gphoto2`), and point `livestack` at the folder:
-
-- **Camera stays still:** Siril aligns and stacks each incoming `.nef`/`.fit` image and updates `mpv` + `live.jpg`.
-- **Camera moves / match fails:** Immediately displays the new frame in `mpv` (zero extra decode/render delay), auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
+- **Camera stays still:** Siril aligns and stacks each incoming `.nef`/`.fit` image at full native 36 MP sensor quality and updates `mpv` + `live.jpg` with a persistent frame counter and lag indicator.
+- **Camera moves / match fails:** Immediately displays the new frame in `mpv`, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
 
 ## Dependencies (Arch / Omarchy)
 
-`siril`, `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
+`gphoto2`, `siril` (with `libraw`), `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
 
-## Usage
+## Build
 
 ```bash
 make
+```
+
+---
+
+## Camera Prep (Nikon D810)
+
+Set once on the camera body before starting:
+- **Autofocus:** `M` (manual) · **Lens VR:** `Off`
+- **Long Exposure NR:** `Off` · **High ISO NR:** `Off`
+- **Exposure delay mode:** `2 s` (**Menu → Custom Settings `d` → Exposure delay mode**) — eliminates mirror-slap vibration while keeping the sensor cool between shots
+- **Cable:** Loop/clip the USB cable to a tripod leg for strain relief; if saving to an external SSD, plug the D810 and SSD into separate laptop USB ports
+
+---
+
+## 1. Live View Mode (Focusing)
+
+Stream Live View over USB directly into `mpv`:
+
+```bash
+gphoto2 --stdout --capture-movie | mpv \
+  --demuxer=lavf --demuxer-lavf-format=mjpeg \
+  --profile=low-latency --no-cache --untimed -
+```
+
+**`mpv` controls:**
+- Zoom in / out: `Alt` + `+` / `-` · Pan: `Alt` + Arrow keys · Reset zoom: `Alt` + `Backspace`
+- Boost faint stars: `3`/`4` (brightness), `1`/`2` (contrast), `5`/`6` (gamma)
+- **Quit Live View:** `q` *(always close Live View before taking stills; USB PTP cannot run both at once)*
+
+---
+
+## 2. Live-Stacking Stream Mode (Auto-Resetting Night Vision)
+
+### Terminal 1 — Start the folder watcher (`mpv` opens immediately)
+
+```bash
 ./livestack ~/Documents/astro/stream
 ```
 
-In another terminal, shoot into that folder with `gphoto2`:
+Or streaming directly to an external SSD (Siril's heavy temp files still stay in `/tmp` RAM disk, capped at ~450 MB):
 ```bash
-gphoto2 --capture-image-and-download --frames 0 --interval 5 \
-  --filename ~/Documents/astro/stream/light_%04n.%C
+./livestack /run/media/$USER/<SSD_NAME>/astro/stream
 ```
 
-## CLI Options
+### Terminal 2 — Capture into the watched folder
 
-Run `./livestack --help` for full details:
+```bash
+mkdir -p ~/Documents/astro/stream
 
-- **Siril stacking:** `--dark <file>`, `--flat <file>`, `--shift-only`, `--32bits`, `--full-res`
-- **Star detection:** `--sigma 3.5`, `--radius 4`, `--roundness 0.4`, `--relax`
+gphoto2 \
+  --set-config expprogram=M \
+  --set-config imagequality="NEF (Raw)" \
+  --set-config f-number=f/2.2 \
+  --set-config iso=3200 \
+  --set-config shutterspeed2=1/2 \
+  --set-config longexpnr=Off
+
+gphoto2 \
+  --capture-image-and-download \
+  --frames 0 \
+  --interval 10 \
+  --filename ~/Documents/astro/stream/sky_%Y%m%d_%H%M%S.%C
+```
+
+- Using `%Y%m%d_%H%M%S` prevents overwrite prompts and ensures every frame is treated as new.
+- **Interval guide:** Full 36 MP Siril stacking takes ~7–8s/frame, so `--interval 10` keeps the HUD green (`OK`) with zero lag. On a static tripod, keep shutter short enough to avoid star trails (`1/2`s at 135mm); on an equatorial mount, use `15`–`30`s at `ISO 800` with `--interval` set to exposure + ~10s.
+
+### `livestack` CLI Options (`./livestack --help`)
+
+- **Siril stacking:** `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount), `--32bits`
+- **Star detection:** `--sigma 3.5`, `--radius 5`, `--roundness 0.4`, `--relax`
 - **Reset & buffer:** `--max-misses 1`, `--max-frames 0`, `--save-min 3`, `--rolling 0`, `--existing`
 - **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 1920`, `--no-osd`, `--no-view`
 
-In `mpv`: `Alt` + `+`/`-` to zoom, `Alt` + arrows to pan, `q` to close.
+---
+
+## 3. Target Mode (Capture Lights for Full Post-Processing in Siril)
+
+Create Siril's standard 4-folder layout for a session:
+
+```bash
+mkdir -p ~/Documents/astro/session1/{lights,darks,biases,flats}
+```
+
+### Exposures up to 30 seconds (example: 120 × 15s at ISO 800 on EQ mount)
+
+```bash
+gphoto2 \
+  --set-config expprogram=M \
+  --set-config imagequality="NEF (Raw)" \
+  --set-config f-number=f/2.2 \
+  --set-config iso=800 \
+  --set-config shutterspeed2=15 \
+  --set-config longexpnr=Off
+
+gphoto2 \
+  --capture-image-and-download \
+  --frames 120 \
+  --interval 20 \
+  --filename ~/Documents/astro/session1/lights/light_%04n.%C
+```
+
+### Bulb exposures > 30 seconds (example: 60 × 60s on EQ mount)
+
+```bash
+gphoto2 \
+  --set-config expprogram=M \
+  --set-config imagequality="NEF (Raw)" \
+  --set-config f-number=f/2.2 \
+  --set-config iso=800 \
+  --set-config shutterspeed2=Bulb \
+  --set-config longexpnr=Off
+
+for i in $(seq -w 1 60); do
+  gphoto2 \
+    --set-config bulb=1 \
+    --wait-event=60s \
+    --set-config bulb=0 \
+    --wait-event-and-download=5s \
+    --filename ~/Documents/astro/session1/lights/light_${i}.%C
+  sleep 3
+done
+```
+
+---
+
+## 4. Calibration Frames
+
+Keep the **exact same ISO** (and same **aperture & focus** for flats) as your `lights/`.
+
+### Biases (30–50 frames — lens cap ON, fastest shutter `1/8000`)
+
+```bash
+gphoto2 --set-config shutterspeed2=1/8000
+gphoto2 \
+  --capture-image-and-download \
+  --frames 40 \
+  --interval 3 \
+  --filename ~/Documents/astro/session1/biases/bias_%04n.%C
+```
+
+### Darks (20–30 frames — lens cap ON, same shutter speed & temperature as lights)
+
+For exposures ≤ 30s (e.g. matching `15`s lights):
+```bash
+gphoto2 --set-config shutterspeed2=15
+gphoto2 \
+  --capture-image-and-download \
+  --frames 25 \
+  --interval 20 \
+  --filename ~/Documents/astro/session1/darks/dark_%04n.%C
+```
+
+For Bulb lights (e.g. matching `60`s lights):
+```bash
+gphoto2 --set-config shutterspeed2=Bulb
+for i in $(seq -w 1 20); do
+  gphoto2 \
+    --set-config bulb=1 \
+    --wait-event=60s \
+    --set-config bulb=0 \
+    --wait-event-and-download=5s \
+    --filename ~/Documents/astro/session1/darks/dark_${i}.%C
+  sleep 3
+done
+```
+
+### Flats (20–30 frames — same focus & aperture, uniform white light source)
+
+Place a white tablet/phone screen (or evenly lit white t-shirt) flat over the lens hood. Find a shutter speed that puts the camera histogram near the middle (~30–50%, e.g. `1/100` to `1/10`), then shoot:
+
+```bash
+gphoto2 --set-config shutterspeed2=1/60
+gphoto2 \
+  --capture-image-and-download \
+  --frames 25 \
+  --interval 3 \
+  --filename ~/Documents/astro/session1/flats/flat_%04n.%C
+```
+
+### Stacking the target session in Siril
+
+1. Open **Siril** and run `cd ~/Documents/astro/session1` in the bottom command bar.
+2. Run **Scripts → `OSC_Preprocessing`** (calibrates with `darks`/`biases`/`flats`, debayers, aligns, sigma-clips, and saves `result.fit`).
