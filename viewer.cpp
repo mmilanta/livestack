@@ -228,10 +228,11 @@ private:
             headline = QString("%1 stacked").arg(stackCount);
         }
 
+        QString queueSuffix;
         if (isBusy && !incomingName.isEmpty()) {
-            headline += QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
+            queueSuffix = QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
         } else if (queuedCount > 0) {
-            headline += QString(" · %1 in queue").arg(queuedCount);
+            queueSuffix = QString(" · %1 in queue").arg(queuedCount);
         }
 
         QString sub;
@@ -251,6 +252,11 @@ private:
         int ty = 10 + fmT.ascent();
         p.setFont(fTitle);
         drawShadowText(p, x, ty, headline, QColor(255, 255, 255));
+
+        if (!queueSuffix.isEmpty()) {
+            p.setFont(fSub);
+            drawShadowText(p, x + fmT.horizontalAdvance(headline) + 2, ty, queueSuffix, QColor(220, 220, 226, 210));
+        }
 
         if (!sub.isEmpty()) {
             p.setFont(fSub);
