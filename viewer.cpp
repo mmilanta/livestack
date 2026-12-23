@@ -303,68 +303,39 @@ private:
     }
 
     void drawIncomingCard(QPainter &p) {
-        const int cardW = 248;
-        const int thumbW = 228;
-        const int thumbH = 152;
-        const int pad = 10;
-        const int footerH = 38;
-        const int cardH = pad + thumbH + footerH + pad;
+        QString label = busyLabel;
+        if (!incomingName.isEmpty()) label += "  ·  " + incomingName;
 
-        QRectF card(width() - cardW - 18, height() - cardH - 18, cardW, cardH);
+        QFont f("Monospace", 10, QFont::DemiBold);
+        QFontMetrics fm(f);
+        int padX = 14, padY = 9, dotD = 8;
+        int boxW = padX * 2 + dotD + 10 + fm.horizontalAdvance(label);
+        int boxH = padY * 2 + fm.height();
+
+        QRectF pill(width() - boxW - 16, height() - boxH - 16, boxW, boxH);
         QPainterPath path;
-        path.addRoundedRect(card, 12, 12);
-        p.fillPath(path, QColor(14, 14, 19, 232));
+        path.addRoundedRect(pill, 9, 9);
+        p.fillPath(path, QColor(14, 14, 19, 220));
 
         double pulse = 0.5 + 0.5 * std::sin(pulsePhase);
-        QColor accent = hasThumb ? QColor(95, 215, 125) : QColor(245, 180, 75);
+        QColor accent(95, 215, 125);
         QColor borderCol = accent;
-        borderCol.setAlpha((int)(110 + 115 * pulse));
-        p.setPen(QPen(borderCol, 1.5));
+        borderCol.setAlpha((int)(100 + 120 * pulse));
+        p.setPen(QPen(borderCol, 1.3));
         p.drawPath(path);
 
-        // Thumbnail preview area
-        QRectF thumbRect(card.left() + pad, card.top() + pad, thumbW, thumbH);
-        QPainterPath tpath;
-        tpath.addRoundedRect(thumbRect, 7, 7);
-        p.save();
-        p.setClipPath(tpath);
-        p.fillRect(thumbRect, QColor(22, 22, 28));
-        if (!incomingThumb.isNull()) {
-            QSizeF scaled = QSizeF(incomingThumb.size()).scaled(thumbRect.size(), Qt::KeepAspectRatioByExpanding);
-            QRectF imgDst(thumbRect.center().x() - scaled.width() * 0.5,
-                          thumbRect.center().y() - scaled.height() * 0.5,
-                          scaled.width(), scaled.height());
-            p.drawPixmap(imgDst, incomingThumb, QRectF(incomingThumb.rect()));
-        } else {
-            QFont f("Monospace", 10);
-            p.setFont(f);
-            p.setPen(QColor(155, 155, 165));
-            p.drawText(thumbRect, Qt::AlignCenter, "New photo\ndecoding…");
-        }
-        p.restore();
-
-        // Pulsing dot + "+ stacking..." label
-        int dotR = 4;
-        QPointF dotPos(card.left() + pad + dotR + 2, thumbRect.bottom() + 17);
         QColor dotCol = accent;
-        dotCol.setAlpha((int)(130 + 125 * pulse));
+        dotCol.setAlpha((int)(120 + 135 * pulse));
         p.setPen(Qt::NoPen);
         p.setBrush(dotCol);
-        p.drawEllipse(dotPos, dotR, dotR);
+        p.drawEllipse(QPointF(pill.left() + padX + dotD * 0.5, pill.center().y()),
+                      dotD * 0.5, dotD * 0.5);
 
-        QFont fLabel("Monospace", 10, QFont::DemiBold);
-        p.setFont(fLabel);
-        p.setPen(QColor(245, 245, 248));
-        p.drawText((int)(dotPos.x() + 10), (int)(dotPos.y() + 4), busyLabel);
-
-        if (!incomingName.isEmpty()) {
-            QFont fFile("Monospace", 8);
-            p.setFont(fFile);
-            p.setPen(QColor(150, 150, 160));
-            QFontMetrics fm(fFile);
-            QString elided = fm.elidedText(incomingName, Qt::ElideMiddle, thumbW - 4);
-            p.drawText((int)(card.left() + pad + 2), (int)(thumbRect.bottom() + 34), elided);
-        }
+        p.setFont(f);
+        p.setPen(QColor(242, 242, 246));
+        p.drawText((int)(pill.left() + padX + dotD + 10),
+                   (int)(pill.top() + padY + fm.ascent()),
+                   label);
     }
 
     void readStdin() {
@@ -402,34 +373,17 @@ private:
             setWindowTitle("LiveStack — Waiting");
             update();
         } else if (type == "incoming") {
-            // Instant notification the moment a new photo lands on disk
             isBusy = true;
-            hasThumb = false;
-            incomingThumb = QPixmap();
             incomingName = o.value("file").toString();
             busyLabel = "New photo · + stacking…";
             update();
         } else if (type == "stacking") {
-            // Decoded candidate preview is ready while Siril stacks it
             isBusy = true;
             incomingName = o.value("file").toString();
             busyLabel = "+ stacking…";
-            QString thumbPath = o.value("thumb").toString();
-            if (!thumbPath.isEmpty()) {
-                QImage img(thumbPath);
-                if (!img.isNull()) {
-                    incomingThumb = QPixmap::fromImage(
-                        img.scaled(460, 310, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-                    );
-                    hasThumb = true;
-                }
-            }
             update();
         } else if (type == "frame") {
-            // Done stacking (or reset to latest) -> hide the "+ stacking" card and show result!
             isBusy = false;
-            hasThumb = false;
-            incomingThumb = QPixmap();
             stackCount = o.value("count").toInt();
             stars = o.value("stars").toInt();
             fwhm = o.value("fwhm").toDouble();
@@ -451,10 +405,7 @@ private:
             setWindowTitle(title);
             update();
         } else if (type == "idle") {
-            // Frame skipped (e.g. --max-misses > 1) -> dismiss "+ stacking" card
             isBusy = false;
-            hasThumb = false;
-            incomingThumb = QPixmap();
             if (o.contains("status")) statusLine = o.value("status").toString();
             if (o.contains("slow")) isSlow = o.value("slow").toBool();
             update();
@@ -465,7 +416,6 @@ private:
 
     QImage rawMainImage;
     QPixmap mainPixmap;
-    QPixmap incomingThumb;
     double brightness = 0.0;
     double contrast = 1.0;
     QString waitingText;
@@ -478,7 +428,6 @@ private:
     bool isSlow = false;
     bool wasReset = false;
     bool isBusy = false;
-    bool hasThumb = false;
     bool showHud = true;
 
     double userZoom = 1.0;

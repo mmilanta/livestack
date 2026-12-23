@@ -309,14 +309,8 @@ class QtViewer:
     def notify_incoming(self, filename: str):
         self._send({"type": "incoming", "file": filename})
 
-    def notify_stacking(self, thumb_path: Path, filename: str):
-        # Copy candidate to a dedicated slot so it never races with the next prepare
-        slot = self.work_dir / "incoming_thumb.ppm"
-        if thumb_path and thumb_path.exists():
-            shutil.copy2(thumb_path, slot)
-            self._send({"type": "stacking", "thumb": str(slot), "file": filename})
-        else:
-            self._send({"type": "stacking", "file": filename})
+    def notify_stacking(self, filename: str):
+        self._send({"type": "stacking", "file": filename})
 
     def show_frame(self, img_path: Path, count: int, stars: int = 0, fwhm: float = 0.0,
                    status: str = "", slow: bool = False, reset: bool = False):
@@ -578,9 +572,9 @@ def main():
                     viewer.notify_idle()
                 continue
 
-            # Show the brand-new photo right away with "+ stacking..." while Siril runs!
+            # Show "+ stacking..." indicator while Siril stacks it
             if viewer:
-                viewer.notify_stacking(cand_img, latest.name)
+                viewer.notify_stacking(latest.name)
 
             # If we've hit --max-frames, save and start fresh with this frame
             if args.max_frames > 0 and stack_count >= args.max_frames:

@@ -3,7 +3,7 @@
 Minimal, low-latency auto-resetting live-stacking folder watcher for any RAW DSLR, mirrorless, or astro FITS camera, powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and a lightweight native **Qt6** viewer (`livestack-view`).
 
 - **Camera stays still:** Siril aligns and stacks each incoming RAW (`.nef`, `.cr2`, `.cr3`, `.arw`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`) or `.fit`/`.fits` frame at full native sensor quality and updates the lossless display with a persistent stack counter and lag indicator.
-- **New photo arrives:** Immediately pops up a corner thumbnail of the brand-new photo with **`+ stacking…`**, then hides it cleanly once stacked.
+- **New photo arrives:** Immediately displays a compact **`New photo · + stacking…`** pill in the bottom-right corner, then hides it cleanly once stacked.
 - **Camera moves / match fails:** Immediately displays the new frame, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
 
 ## Dependencies
