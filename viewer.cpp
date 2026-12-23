@@ -205,20 +205,15 @@ private:
     void drawShortcutHint(QPainter &p) {
         QString tone;
         if (std::fabs(brightness) >= 1e-4 || std::fabs(contrast - 1.0) >= 1e-4) {
-            tone = QString("   [C:%1% B:%2% · 0 reset]")
+            tone = QString("  [C:%1% B:%2%]")
                        .arg((int)std::lround(contrast * 100))
                        .arg((int)std::lround(brightness * 100));
         }
-        QString line1 = "Scroll/+/- Zoom  ·  Drag Pan  ·  F Fit  ·  H Hide HUD  ·  Q Quit";
-        QString line2 = "1/2 Contrast  ·  3/4 Brightness  ·  0 Reset tone" + tone;
+        QString line = "Scroll/+/- Zoom · Drag Pan · F Fit · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + tone;
 
         QFont f("Monospace", 9);
-        QFontMetrics fm(f);
         p.setFont(f);
-        int y2 = height() - 16;
-        int y1 = y2 - fm.height() - 3;
-        drawShadowText(p, 18, y1, line1, QColor(220, 220, 225, 190));
-        drawShadowText(p, 18, y2, line2, QColor(220, 220, 225, 190));
+        drawShadowText(p, 18, height() - 16, line, QColor(220, 220, 225, 190));
     }
 
     void drawTopLeftHud(QPainter &p) {
