@@ -32,6 +32,16 @@ RAW_EXTS = {".nef", ".dng", ".cr2", ".cr3", ".arw", ".raf", ".orf", ".rw2", ".pe
 IMAGE_EXTS = FITS_EXTS | RAW_EXTS
 
 
+def find_siril_cli() -> str:
+    found = shutil.which("siril-cli")
+    if found:
+        return found
+    mac_path = Path("/Applications/Siril.app/Contents/MacOS/siril-cli")
+    if mac_path.exists():
+        return str(mac_path)
+    return "siril-cli"
+
+
 class SirilPipe:
     DONE_MARKERS = (
         "log: waiting for second image",
@@ -117,7 +127,7 @@ class SirilPipe:
         self.fd_in = os.open(self.inpipe, os.O_RDWR | os.O_NONBLOCK)
         self.fd_out = os.open(self.outpipe, os.O_RDWR | os.O_NONBLOCK)
         self.proc = subprocess.Popen(
-            ["siril-cli", "-d", str(self.work_dir), "-p", "-r", str(self.inpipe), "-w", str(self.outpipe)],
+            [find_siril_cli(), "-d", str(self.work_dir), "-p", "-r", str(self.inpipe), "-w", str(self.outpipe)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

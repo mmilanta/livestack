@@ -1,13 +1,19 @@
-# D810 LiveStack
+# LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher for Nikon D810 (and other `gphoto2` DSLRs), powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and **`mpv`**.
+Minimal, low-latency auto-resetting live-stacking folder watcher for any RAW DSLR, mirrorless, or astro FITS camera, powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and **`mpv`**.
 
-- **Camera stays still:** Siril aligns and stacks each incoming `.nef`/`.fit` image at full native 36 MP sensor quality and updates `mpv` + `live.jpg` with a persistent frame counter and lag indicator.
+- **Camera stays still:** Siril aligns and stacks each incoming RAW (`.nef`, `.cr2`, `.cr3`, `.arw`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`) or `.fit`/`.fits` frame at full native sensor quality and updates `mpv` + `live.jpg` with a persistent frame counter and lag indicator.
 - **Camera moves / match fails:** Immediately displays the new frame in `mpv`, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
 
-## Dependencies (Arch / Omarchy)
+## Dependencies
 
-`gphoto2`, `siril` (with `libraw`), `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
+- **Arch / Omarchy Linux:** `gphoto2`, `siril` (with `libraw`), `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
+- **macOS (Homebrew):**
+  ```bash
+  brew install gphoto2 mpv cfitsio libraw jpeg-turbo pkg-config
+  brew install --cask siril
+  ```
+  *(On macOS, `livestack` automatically finds `/Applications/Siril.app/Contents/MacOS/siril-cli`. Before running `gphoto2`, run `killall PTPCamera` if macOS grabs the camera over USB.)*
 
 ## Build
 
@@ -17,13 +23,15 @@ make
 
 ---
 
-## Camera Prep (Nikon D810)
+## Camera Prep (Nikon D810 Example)
 
 Set once on the camera body before starting:
-- **Autofocus:** `M` (manual) · **Lens VR:** `Off`
+- **Autofocus:** `M` (manual) · **Lens VR / IS / IBIS:** `Off`
 - **Long Exposure NR:** `Off` · **High ISO NR:** `Off`
-- **Exposure delay mode:** `2 s` (**Menu → Custom Settings `d` → Exposure delay mode**) — eliminates mirror-slap vibration while keeping the sensor cool between shots
-- **Cable:** Loop/clip the USB cable to a tripod leg for strain relief; if saving to an external SSD, plug the D810 and SSD into separate laptop USB ports
+- **Exposure delay mode:** `2 s` (on Nikon: **Menu → Custom Settings `d` → Exposure delay mode**) — eliminates mirror-slap vibration while keeping the sensor cool between shots
+- **Cable:** Loop/clip the USB cable to a tripod leg for strain relief; if saving to an external SSD, plug the camera and SSD into separate laptop USB ports
+
+*(Note: The `gphoto2 --set-config` keys below are tested on Nikon D810. For Canon/Sony/Fuji bodies, run `gphoto2 --list-config` to check the exact config key names for shutter, ISO, aperture, and image quality.)*
 
 ---
 
@@ -52,9 +60,10 @@ gphoto2 --stdout --capture-movie | mpv \
 ./livestack ~/Documents/astro/stream
 ```
 
-Or streaming directly to an external SSD (Siril's heavy temp files still stay in `/tmp` RAM disk, capped at ~450 MB):
+Or streaming directly to an external SSD (Siril's heavy temp files stay in `/tmp`, capped at ~450 MB):
 ```bash
-./livestack /run/media/$USER/<SSD_NAME>/astro/stream
+./livestack /run/media/$USER/<SSD_NAME>/astro/stream      # Linux
+./livestack /Volumes/<SSD_NAME>/astro/stream              # macOS
 ```
 
 ### Terminal 2 — Capture into the watched folder
