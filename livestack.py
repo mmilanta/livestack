@@ -274,8 +274,8 @@ class SirilPipe:
 
 
 class ImvViewer:
-    """Lightweight Wayland/X11 image viewer (imv) using lossless 16-bit farbfeld (.ff)
-    frames, flicker-free imv-msg hot-reload, and a live shell-expanded status overlay."""
+    """Lightweight Wayland/X11 image viewer (imv) using two ping-pong lossless
+    16-bit farbfeld (.ff) slots, imv-msg goto hot-reload, and a live status overlay."""
 
     ext = ".ff"
 
@@ -284,17 +284,15 @@ class ImvViewer:
         self.show_osd = show_osd
         self.status_file = work_dir / "status.txt"
         self.conf_file = work_dir / "imv.conf"
+        self.slots = [work_dir / "display_0.ff", work_dir / "display_1.ff"]
         self.proc = None
-        self.toggle = 0
+        self.active = 0  # index into self.slots (0 -> imv index 1, 1 -> imv index 2)
 
-    def _write_placeholder(self) -> Path:
-        # 640x400 solid black 16-bit farbfeld placeholder so imv opens immediately
+    def _write_placeholder(self, path: Path):
         w, h = 640, 400
         hdr = b"farbfeld" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
         px = b"\x00\x00\x00\x00\x00\x00\xff\xff" * (w * h)
-        p = self.work_dir / "waiting.ff"
-        p.write_bytes(hdr + px)
-        return p
+        path.write_bytes(hdr + px)
 
     def _write_status(self, text: str, subtext: str = ""):
         msg = f"{text}   |   {subtext}" if subtext else text
@@ -304,7 +302,9 @@ class ImvViewer:
 
     def start(self, initial_msg: str = "Waiting for frames..."):
         self._write_status(initial_msg)
-        placeholder = self._write_placeholder()
+        for s in self.slots:
+            self._write_placeholder(s)
+        self.active = 0
         ovl_flag = "true" if self.show_osd else "false"
         self.conf_file.write_text(
             f"[options]\n"
@@ -321,13 +321,14 @@ class ImvViewer:
         )
         env = dict(os.environ)
         env["imv_config"] = str(self.conf_file)
+        # Launch with 2 permanent ping-pong slots (avoids imv 5.0.1 `close` segfault!)
         self.proc = subprocess.Popen(
-            ["imv", str(placeholder)],
+            ["imv", str(self.slots[0]), str(self.slots[1])],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.35)
+        time.sleep(0.4)
 
     def _msg(self, *args) -> bool:
         if self.proc is None or self.proc.poll() is not None:
@@ -341,11 +342,15 @@ class ImvViewer:
 
     def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
         self._write_status(text, subtext)
-        # Re-open current frame? imv refreshes overlay_text on navigation/reload;
-        # toggle overlay twice if needed only on status-only update
-        if self.show_osd and self.proc is not None and self.proc.poll() is None:
-            self._msg("overlay")
-            self._msg("overlay")
+        # Copy active image to inactive slot and jump so imv re-evaluates overlay_text
+        if self.proc is not None and self.proc.poll() is None:
+            nxt = self.active ^ 1
+            if self.slots[self.active].exists():
+                tmp = self.slots[nxt].with_suffix(".tmp")
+                shutil.copy2(self.slots[self.active], tmp)
+                tmp.replace(self.slots[nxt])
+                self.active = nxt
+                self._msg("goto", str(self.active + 1))
 
     def show(self, img_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
              subtext: str = "", slow: bool = False):
@@ -355,13 +360,12 @@ class ImvViewer:
             self.start()
         if osd_text:
             self._write_status(osd_text, subtext)
-        self.toggle ^= 1
-        slot = self.work_dir / f"display_{self.toggle}{img_path.suffix}"
-        shutil.copy2(img_path, slot)
-        # Load new frame first, switch to it, then close the old one (zero black flash!)
-        if self._msg("open", str(slot)):
-            self._msg("goto", "-1")
-            self._msg("close", "1")
+        nxt = self.active ^ 1
+        tmp = self.slots[nxt].with_suffix(".tmp")
+        shutil.copy2(img_path, tmp)
+        tmp.replace(self.slots[nxt])
+        self.active = nxt
+        self._msg("goto", str(self.active + 1))
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
