@@ -209,7 +209,7 @@ private:
                        .arg((int)std::lround(contrast * 100))
                        .arg((int)std::lround(brightness * 100));
         }
-        QString line = "Scroll/+/- Zoom · Drag Pan · F Fit · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + tone;
+        QString line = "F Fit · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + tone;
 
         QFont f("Monospace", 9);
         p.setFont(f);
