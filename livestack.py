@@ -17,7 +17,6 @@ import re
 import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -27,6 +26,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 RENDER_BIN = SCRIPT_DIR / "astro_render"
+VIEWER_BIN = SCRIPT_DIR / "livestack-view"
 FITS_EXTS = {".fit", ".fits", ".fts"}
 RAW_EXTS = {".nef", ".dng", ".cr2", ".cr3", ".arw", ".raf", ".orf", ".rw2", ".pef"}
 IMAGE_EXTS = FITS_EXTS | RAW_EXTS
@@ -273,132 +273,81 @@ class SirilPipe:
         self.ls_active = False
 
 
-class MpvViewer:
-    """Opens an mpv window immediately and reloads images cleanly over a PERSISTENT
-    JSON IPC socket so the top-left osd-overlay stays permanently visible."""
+class QtViewer:
+    """Drives our lightweight native Qt6 viewer (livestack-view) over stdin JSON lines.
+    Displays lossless RGB .ppm frames, a persistent stack counter + lag HUD, and a
+    temporary '+ stacking...' incoming-photo card that disappears once stacking finishes."""
 
-    # ASS colors are BGR (&HBBGGRR&)
-    COLORS = {
-        "waiting": "&H9999DD&",
-        "stacking": "&H77DD66&",  # crisp green when stacking >= 2
-        "single": "&H55AAFF&",    # amber for 1 frame / reset
-        "raw": "&H5555FF&",       # red for unaligned raw fallback
-    }
-
-    def __init__(self, work_dir: Path, show_osd: bool = True):
+    def __init__(self, work_dir: Path):
         self.work_dir = work_dir
-        self.show_osd = show_osd
-        self.sock_path = work_dir / "mpv.sock"
         self.proc = None
-        self.sock = None
         self.toggle = 0
 
-    def _connect(self) -> bool:
-        if self.sock is not None:
-            return True
-        if not self.sock_path.exists():
-            return False
-        try:
-            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.settimeout(1.5)
-            s.connect(str(self.sock_path))
-            s.setblocking(False)
-            self.sock = s
-            return True
-        except OSError:
-            return False
-
-    def _disconnect(self):
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
-
-    def start(self, initial_msg: str = "Waiting for frames..."):
-        self._disconnect()
-        self.sock_path.unlink(missing_ok=True)
+    def start(self, initial_msg: str = "Waiting for images…"):
         self.proc = subprocess.Popen(
-            [
-                "mpv",
-                "--title=Live Stack — Waiting",
-                "--force-window=yes",
-                "--idle=yes",
-                "--keep-open=yes",
-                "--image-display-duration=inf",
-                "--osd-level=1",
-                f"--input-ipc-server={self.sock_path}",
-            ],
+            [str(VIEWER_BIN)],
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
         )
-        for _ in range(40):
-            if self.sock_path.exists() and self._connect():
-                break
-            time.sleep(0.1)
-        self.set_overlay(initial_msg, state="waiting", title="Live Stack — Waiting")
+        self._send({"type": "waiting", "text": initial_msg})
 
-    def _send(self, cmd) -> bool:
-        if not self._connect():
-            return False
-        try:
-            # Drain any pending mpv event lines so the socket receive buffer stays empty
-            while True:
-                try:
-                    if not self.sock.recv(65536):
-                        self._disconnect()
-                        return False
-                except BlockingIOError:
-                    break
-            self.sock.sendall((json.dumps({"command": cmd}) + "\n").encode("utf-8"))
-            return True
-        except OSError:
-            self._disconnect()
-            return False
+    def is_closed(self) -> bool:
+        return self.proc is not None and self.proc.poll() is not None
 
-    def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
-        if title:
-            self._send(["set_property", "title", title])
-        if not self.show_osd:
+    def _send(self, obj: dict):
+        if self.proc is None or self.proc.poll() is not None or self.proc.stdin is None:
             return
-        color = self.COLORS.get(state, self.COLORS["stacking"])
-        safe = text.replace("{", "(").replace("}", ")")
-        ass = f"{{\\an7\\pos(18,14)\\fs26\\b1\\bord2\\shad1\\c{color}\\3c&H000000&}}{safe}"
-        if subtext:
-            safe_sub = subtext.replace("{", "(").replace("}", ")")
-            sub_col = "&H3355FF&" if slow else "&HBBBBBB&"
-            ass += f"\\N{{\\fs18\\b0\\c{sub_col}}}{safe_sub}"
-        self._send({
-            "name": "osd-overlay",
-            "id": 1,
-            "format": "ass-events",
-            "data": ass,
-        })
+        try:
+            self.proc.stdin.write(json.dumps(obj) + "\n")
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            pass
 
-    def show(self, img_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
-             subtext: str = "", slow: bool = False):
+    def notify_incoming(self, filename: str):
+        self._send({"type": "incoming", "file": filename})
+
+    def notify_stacking(self, thumb_path: Path, filename: str):
+        # Copy candidate to a dedicated slot so it never races with the next prepare
+        slot = self.work_dir / "incoming_thumb.ppm"
+        if thumb_path and thumb_path.exists():
+            shutil.copy2(thumb_path, slot)
+            self._send({"type": "stacking", "thumb": str(slot), "file": filename})
+        else:
+            self._send({"type": "stacking", "file": filename})
+
+    def show_frame(self, img_path: Path, count: int, stars: int = 0, fwhm: float = 0.0,
+                   status: str = "", slow: bool = False, reset: bool = False):
         if not img_path.exists():
             return
-        if self.proc is None or self.proc.poll() is not None:
-            self.start()
         self.toggle ^= 1
-        slot = self.work_dir / f"display_{self.toggle}{img_path.suffix}"
+        slot = self.work_dir / f"display_{self.toggle}.ppm"
         shutil.copy2(img_path, slot)
-        self._send(["loadfile", str(slot), "replace"])
-        if osd_text:
-            self.set_overlay(osd_text, state=state, title=title or f"Live Stack · {osd_text}",
-                             subtext=subtext, slow=slow)
+        self._send({
+            "type": "frame",
+            "image": str(slot),
+            "count": count,
+            "stars": stars,
+            "fwhm": fwhm,
+            "status": status,
+            "slow": slow,
+            "reset": reset,
+        })
+
+    def notify_idle(self, status: str = "", slow: bool = False):
+        self._send({"type": "idle", "status": status, "slow": slow})
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
-            self._send(["quit"])
+            self._send({"type": "quit"})
             try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
                 self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+            except Exception:
                 self.proc.terminate()
-        self._disconnect()
-        self.sock_path.unlink(missing_ok=True)
 
 
 def list_inputs(watch_dir: Path):
@@ -498,8 +447,7 @@ def main():
     g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
     g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
     g_view.add_argument("--width", type=int, default=2560, help="Preview width in pixels (0=full native resolution)")
-    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status overlay in mpv")
-    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.ppm on disk")
+    g_view.add_argument("--no-view", action="store_true", help="Headless mode; do not open UI window, write live.ppm on disk")
     args = ap.parse_args()
 
     watch_dir = Path(args.dir).expanduser().resolve()
@@ -508,7 +456,7 @@ def main():
     work_dir = Path(tempfile.mkdtemp(prefix="livestack_"))
     live_fits = work_dir / "live_stack_00001.fit"
     live_preview = (watch_dir / "live.ppm") if args.no_view else (work_dir / "live.ppm")
-    viewer = None if args.no_view else MpvViewer(work_dir, show_osd=(not args.no_osd))
+    viewer = None if args.no_view else QtViewer(work_dir)
 
     siril = SirilPipe(
         work_dir,
@@ -584,6 +532,8 @@ def main():
 
     try:
         while running:
+            if viewer and viewer.is_closed():
+                break
             unseen = [p for p in list_inputs(watch_dir) if p.name not in seen]
             if not unseen:
                 time.sleep(0.15)
@@ -600,7 +550,13 @@ def main():
                 latest = unseen[0]
             seen.add(latest.name)
 
+            # Immediately tell the UI a new photo arrived!
+            if viewer:
+                viewer.notify_incoming(latest.name)
+
             if not wait_stable(latest):
+                if viewer:
+                    viewer.notify_idle()
                 continue
 
             frame_mtime = latest.stat().st_mtime
@@ -614,11 +570,17 @@ def main():
             now = datetime.now().strftime("%H:%M:%S")
 
             # Single-pass RAW -> FITS + lossless candidate preview
-            fits_in, cand_jpg = prepare_frame(
+            fits_in, cand_img = prepare_frame(
                 latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked
             )
             if fits_in is None:
+                if viewer:
+                    viewer.notify_idle()
                 continue
+
+            # Show the brand-new photo right away with "+ stacking..." while Siril runs!
+            if viewer:
+                viewer.notify_stacking(cand_img, latest.name)
 
             # If we've hit --max-frames, save and start fresh with this frame
             if args.max_frames > 0 and stack_count >= args.max_frames:
@@ -633,25 +595,24 @@ def main():
                 miss_streak = 0
                 stack_count += 1
                 if stack_count == 1:
-                    # Frame #1 is identical to cand_jpg — zero extra render needed!
-                    shutil.copy2(cand_jpg, live_preview)
+                    shutil.copy2(cand_img, live_preview)
                 else:
                     render_fits_jpg(live_fits, live_preview, args.width, args.stretch, args.clip, args.linked)
                 siril.prune_temp_fits()
                 proc_s = time.monotonic() - t0
                 sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                 extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
-                osd = f"STACKING: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
                 if viewer:
-                    viewer.show(
+                    viewer.show_frame(
                         live_preview,
-                        osd,
-                        state=("stacking" if stack_count >= 2 else "single"),
-                        title=f"Live Stack ({stack_count}f){' [SLOW]' if is_slow else ''}",
-                        subtext=sub,
+                        count=stack_count,
+                        stars=stars,
+                        fwhm=fwhm,
+                        status=sub,
                         slow=is_slow,
+                        reset=False,
                     )
-                print(f"[{now}] {latest.name} -> {osd} | {sub}", flush=True)
+                print(f"[{now}] {latest.name} -> STACKED: {stack_count}f{extra} | {sub}", flush=True)
             else:
                 miss_streak += 1
                 if miss_streak < max(1, args.max_misses) and stack_count > 0:
@@ -659,28 +620,23 @@ def main():
                     proc_s = time.monotonic() - t0
                     sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
                     if viewer:
-                        viewer.set_overlay(
-                            f"STACKING: {stack_count} frames (skipped {miss_streak}/{args.max_misses})",
-                            state="single",
-                            title=f"Live Stack ({stack_count}f)",
-                            subtext=sub,
-                            slow=is_slow,
-                        )
+                        viewer.notify_idle(status=f"skipped ({miss_streak}/{args.max_misses}) · {sub}", slow=is_slow)
                     print(f"[{now}] {latest.name} -> SKIPPED ({miss_streak}/{args.max_misses}) | {sub}", flush=True)
                 else:
-                    # IMMEDIATELY push lossless preview to mpv BEFORE resetting Siril — zero UI wait!
+                    # IMMEDIATELY swap main canvas to the new angle & dismiss "+ stacking..." card!
                     prev = stack_count
-                    shutil.copy2(cand_jpg, live_preview)
+                    shutil.copy2(cand_img, live_preview)
                     ui_dt = time.monotonic() - t0
                     sub_ui, is_slow_ui = timing_status(ui_dt, frame_mtime, dropped_now)
                     if viewer:
-                        viewer.show(
+                        viewer.show_frame(
                             live_preview,
-                            f"NEW ANGLE · 1 frame ({latest.name})",
-                            state="single",
-                            title="Live Stack (1f — reset)",
-                            subtext=sub_ui,
+                            count=1,
+                            stars=0,
+                            fwhm=0.0,
+                            status=sub_ui,
                             slow=is_slow_ui,
+                            reset=True,
                         )
 
                     maybe_save("auto")
@@ -688,31 +644,22 @@ def main():
                     siril.reset(keep=fits_in)
                     stack_count = 0
 
-                    # Seed Siril with the ALREADY-CONVERTED FITS (no second RAW decode!)
                     ok2, _, _ = siril.livestack_fits(fits_in)
                     total_s = time.monotonic() - t0
                     sub_tot, is_slow_tot = timing_status(total_s, frame_mtime, dropped_now)
                     if ok2:
                         stack_count = 1
                         siril.prune_temp_fits()
-                        if viewer and is_slow_tot != is_slow_ui:
-                            viewer.set_overlay(
-                                f"NEW ANGLE · 1 frame ({latest.name})",
-                                state="single",
-                                title=f"Live Stack (1f){' [SLOW]' if is_slow_tot else ''}",
-                                subtext=sub_tot,
-                                slow=is_slow_tot,
-                            )
                         print(f"[{now}] {latest.name} -> RESET (was {prev}f, now 1f | UI {ui_dt:.2f}s) | {sub_tot}", flush=True)
                     else:
                         siril.reset()
                         if viewer:
-                            viewer.set_overlay(
-                                f"LIVE RAW · 0 stacked ({latest.name})",
-                                state="raw",
-                                title="Live Stack (raw)",
-                                subtext=sub_tot,
+                            viewer.show_frame(
+                                live_preview,
+                                count=0,
+                                status=sub_tot,
                                 slow=is_slow_tot,
+                                reset=True,
                             )
                         print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s) | {sub_tot}", flush=True)
 
