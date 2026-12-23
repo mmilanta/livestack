@@ -306,14 +306,14 @@ class QtViewer:
         except BrokenPipeError:
             pass
 
-    def notify_incoming(self, filename: str):
-        self._send({"type": "incoming", "file": filename})
+    def notify_incoming(self, filename: str, queued: int = 0):
+        self._send({"type": "incoming", "file": filename, "queued": queued})
 
-    def notify_stacking(self, filename: str):
-        self._send({"type": "stacking", "file": filename})
+    def notify_stacking(self, filename: str, queued: int = 0):
+        self._send({"type": "stacking", "file": filename, "queued": queued})
 
     def show_frame(self, img_path: Path, count: int, stars: int = 0, fwhm: float = 0.0,
-                   status: str = "", slow: bool = False, reset: bool = False):
+                   status: str = "", slow: bool = False, reset: bool = False, queued: int = 0):
         if not img_path.exists():
             return
         self.toggle ^= 1
@@ -323,6 +323,7 @@ class QtViewer:
             "type": "frame",
             "image": str(slot),
             "count": count,
+            "queued": queued,
             "stars": stars,
             "fwhm": fwhm,
             "status": status,
@@ -330,8 +331,8 @@ class QtViewer:
             "reset": reset,
         })
 
-    def notify_idle(self, status: str = "", slow: bool = False):
-        self._send({"type": "idle", "status": status, "slow": slow})
+    def notify_idle(self, status: str = "", slow: bool = False, queued: int = 0):
+        self._send({"type": "idle", "status": status, "slow": slow, "queued": queued})
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -480,10 +481,12 @@ def main():
     cadence_s = None
     total_dropped = 0
 
+    def count_queued() -> int:
+        return len([p for p in list_inputs(watch_dir) if p.name not in seen])
+
     def timing_status(proc_s: float, frame_mtime: float, dropped_now: int):
         lag_s = max(0.0, time.time() - frame_mtime)
-        # Check if another frame is ALREADY waiting in the folder right now
-        queued_now = len([p for p in list_inputs(watch_dir) if p.name not in seen])
+        queued_now = count_queued()
         is_slow = (
             dropped_now > 0
             or queued_now > 0
@@ -493,12 +496,10 @@ def main():
         if cadence_s is not None:
             parts.append(f"in every {cadence_s:.1f}s")
         parts.append(f"lag {lag_s:.1f}s")
-        if queued_now > 0:
-            parts.append(f"queued {queued_now}")
         if total_dropped > 0:
             parts.append(f"dropped {total_dropped}")
         prefix = "SLOW (accumulating delay) · " if is_slow else "OK · "
-        return prefix + " · ".join(parts), is_slow
+        return prefix + " · ".join(parts), is_slow, queued_now
 
     def maybe_save(tag="stack"):
         if args.save_min > 0 and stack_count >= args.save_min and live_fits.exists():
@@ -544,13 +545,13 @@ def main():
                 latest = unseen[0]
             seen.add(latest.name)
 
-            # Immediately tell the UI a new photo arrived!
+            # Immediately tell the UI a new photo arrived + how many are waiting in queue
             if viewer:
-                viewer.notify_incoming(latest.name)
+                viewer.notify_incoming(latest.name, queued=count_queued())
 
             if not wait_stable(latest):
                 if viewer:
-                    viewer.notify_idle()
+                    viewer.notify_idle(queued=count_queued())
                 continue
 
             frame_mtime = latest.stat().st_mtime
@@ -569,12 +570,12 @@ def main():
             )
             if fits_in is None:
                 if viewer:
-                    viewer.notify_idle()
+                    viewer.notify_idle(queued=count_queued())
                 continue
 
-            # Show "+ stacking..." indicator while Siril stacks it
+            # Update top header with current filename & live queue depth while Siril stacks it
             if viewer:
-                viewer.notify_stacking(latest.name)
+                viewer.notify_stacking(latest.name, queued=count_queued())
 
             # If we've hit --max-frames, save and start fresh with this frame
             if args.max_frames > 0 and stack_count >= args.max_frames:
@@ -594,7 +595,7 @@ def main():
                     render_fits_jpg(live_fits, live_preview, args.width, args.stretch, args.clip, args.linked)
                 siril.prune_temp_fits()
                 proc_s = time.monotonic() - t0
-                sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
+                sub, is_slow, q_now = timing_status(proc_s, frame_mtime, dropped_now)
                 extra = f" · {stars} stars (FWHM {fwhm:.1f})" if stars else ""
                 if viewer:
                     viewer.show_frame(
@@ -605,23 +606,28 @@ def main():
                         status=sub,
                         slow=is_slow,
                         reset=False,
+                        queued=q_now,
                     )
-                print(f"[{now}] {latest.name} -> STACKED: {stack_count}f{extra} | {sub}", flush=True)
+                print(f"[{now}] {latest.name} -> STACKED: {stack_count}f{extra} | {sub} | {q_now} in queue", flush=True)
             else:
                 miss_streak += 1
                 if miss_streak < max(1, args.max_misses) and stack_count > 0:
                     siril.prune_temp_fits()
                     proc_s = time.monotonic() - t0
-                    sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
+                    sub, is_slow, q_now = timing_status(proc_s, frame_mtime, dropped_now)
                     if viewer:
-                        viewer.notify_idle(status=f"skipped ({miss_streak}/{args.max_misses}) · {sub}", slow=is_slow)
+                        viewer.notify_idle(
+                            status=f"skipped ({miss_streak}/{args.max_misses}) · {sub}",
+                            slow=is_slow,
+                            queued=q_now,
+                        )
                     print(f"[{now}] {latest.name} -> SKIPPED ({miss_streak}/{args.max_misses}) | {sub}", flush=True)
                 else:
-                    # IMMEDIATELY swap main canvas to the new angle & dismiss "+ stacking..." card!
+                    # IMMEDIATELY swap main canvas to the new angle & clear stacking status
                     prev = stack_count
                     shutil.copy2(cand_img, live_preview)
                     ui_dt = time.monotonic() - t0
-                    sub_ui, is_slow_ui = timing_status(ui_dt, frame_mtime, dropped_now)
+                    sub_ui, is_slow_ui, q_now = timing_status(ui_dt, frame_mtime, dropped_now)
                     if viewer:
                         viewer.show_frame(
                             live_preview,
@@ -631,6 +637,7 @@ def main():
                             status=sub_ui,
                             slow=is_slow_ui,
                             reset=True,
+                            queued=q_now,
                         )
 
                     maybe_save("auto")
@@ -640,7 +647,7 @@ def main():
 
                     ok2, _, _ = siril.livestack_fits(fits_in)
                     total_s = time.monotonic() - t0
-                    sub_tot, is_slow_tot = timing_status(total_s, frame_mtime, dropped_now)
+                    sub_tot, is_slow_tot, q_tot = timing_status(total_s, frame_mtime, dropped_now)
                     if ok2:
                         stack_count = 1
                         siril.prune_temp_fits()
@@ -654,6 +661,7 @@ def main():
                                 status=sub_tot,
                                 slow=is_slow_tot,
                                 reset=True,
+                                queued=q_tot,
                             )
                         print(f"[{now}] {latest.name} -> RAW (unalignable | UI {ui_dt:.2f}s) | {sub_tot}", flush=True)
 

@@ -11,7 +11,6 @@
 #include <QPixmap>
 #include <QPointF>
 #include <QSocketNotifier>
-#include <QTimer>
 #include <QWheelEvent>
 #include <QWidget>
 
@@ -27,17 +26,6 @@ public:
         resize(1280, 820);
         setAttribute(Qt::WA_OpaquePaintEvent);
         setMouseTracking(true);
-
-        // Pulse animation timer for the "+ stacking..." indicator
-        animTimer = new QTimer(this);
-        animTimer->setInterval(80);
-        connect(animTimer, &QTimer::timeout, this, [this]() {
-            if (isBusy) {
-                pulsePhase += 0.22;
-                update();
-            }
-        });
-        animTimer->start();
 
         // Non-blocking stdin JSON-lines reader
         int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -76,9 +64,6 @@ protected:
         if (showHud) {
             drawTopLeftHud(p);
             drawShortcutHint(p);
-        }
-        if (isBusy) {
-            drawIncomingCard(p);
         }
     }
 
@@ -238,14 +223,20 @@ private:
 
     void drawTopLeftHud(QPainter &p) {
         QString headline;
-        if (stackCount <= 0 && mainPixmap.isNull()) {
+        if (stackCount <= 0 && mainPixmap.isNull() && !isBusy) {
             headline = "Waiting for images…";
         } else if (stackCount <= 0) {
-            headline = "0 stacked (live raw)";
+            headline = "0 stacked";
         } else if (stackCount == 1) {
             headline = wasReset ? "1 stacked · new angle" : "1 stacked";
         } else {
             headline = QString("%1 stacked").arg(stackCount);
+        }
+
+        if (isBusy && !incomingName.isEmpty()) {
+            headline += QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
+        } else if (queuedCount > 0) {
+            headline += QString(" · %1 in queue").arg(queuedCount);
         }
 
         QString sub;
@@ -271,22 +262,6 @@ private:
             QColor subCol = isSlow ? QColor(255, 110, 100) : QColor(230, 230, 235, 210);
             drawShadowText(p, x, ty + 5 + fmS.ascent(), sub, subCol);
         }
-    }
-
-    void drawIncomingCard(QPainter &p) {
-        QString label = busyLabel;
-        if (!incomingName.isEmpty()) label += "  ·  " + incomingName;
-
-        QFont f("Monospace", 10, QFont::DemiBold);
-        QFontMetrics fm(f);
-        int textW = fm.horizontalAdvance(label);
-        int x = width() - textW - 20;
-        int y = height() - 18;
-
-        double pulse = 0.5 + 0.5 * std::sin(pulsePhase);
-        QColor col(255, 255, 255, (int)(160 + 95 * pulse));
-        p.setFont(f);
-        drawShadowText(p, x, y, label, col);
     }
 
     void readStdin() {
@@ -323,19 +298,16 @@ private:
             waitingText = o.value("text").toString();
             setWindowTitle("LiveStack — Waiting");
             update();
-        } else if (type == "incoming") {
+        } else if (type == "incoming" || type == "stacking") {
             isBusy = true;
             incomingName = o.value("file").toString();
-            busyLabel = "New photo · + stacking…";
-            update();
-        } else if (type == "stacking") {
-            isBusy = true;
-            incomingName = o.value("file").toString();
-            busyLabel = "+ stacking…";
+            queuedCount = o.value("queued").toInt(0);
             update();
         } else if (type == "frame") {
             isBusy = false;
+            incomingName.clear();
             stackCount = o.value("count").toInt();
+            queuedCount = o.value("queued").toInt(0);
             stars = o.value("stars").toInt();
             fwhm = o.value("fwhm").toDouble();
             statusLine = o.value("status").toString();
@@ -357,6 +329,8 @@ private:
             update();
         } else if (type == "idle") {
             isBusy = false;
+            incomingName.clear();
+            queuedCount = o.value("queued").toInt(0);
             if (o.contains("status")) statusLine = o.value("status").toString();
             if (o.contains("slow")) isSlow = o.value("slow").toBool();
             update();
@@ -372,8 +346,8 @@ private:
     QString waitingText;
     QString statusLine;
     QString incomingName;
-    QString busyLabel = "+ stacking…";
     int stackCount = 0;
+    int queuedCount = 0;
     int stars = 0;
     double fwhm = 0.0;
     bool isSlow = false;
@@ -385,11 +359,9 @@ private:
     QPointF panOffset{0, 0};
     bool dragging = false;
     QPointF lastMouse;
-    double pulsePhase = 0.0;
 
     QByteArray inBuf;
     QSocketNotifier *notifier = nullptr;
-    QTimer *animTimer = nullptr;
 };
 
 int main(int argc, char **argv) {
