@@ -485,21 +485,21 @@ def main():
         return len([p for p in list_inputs(watch_dir) if p.name not in seen])
 
     def timing_status(proc_s: float, frame_mtime: float, dropped_now: int):
-        lag_s = max(0.0, time.time() - frame_mtime)
         queued_now = count_queued()
+        if args.existing:
+            # Replaying archived files: mtime is in the past and queue is just remaining files
+            return f"{proc_s:.1f}s/frame", False, queued_now
+
         is_slow = (
             dropped_now > 0
             or queued_now > 0
-            or (cadence_s is not None and proc_s > cadence_s * 0.90)
+            or (cadence_s is not None and proc_s > cadence_s * 0.95)
         )
-        parts = [f"proc {proc_s:.1f}s"]
-        if cadence_s is not None:
-            parts.append(f"in every {cadence_s:.1f}s")
-        parts.append(f"lag {lag_s:.1f}s")
+        rate = f"{proc_s:.1f}s / {cadence_s:.1f}s" if cadence_s is not None else f"{proc_s:.1f}s/frame"
+        parts = [f"SLOW {rate}" if is_slow else rate]
         if total_dropped > 0:
             parts.append(f"dropped {total_dropped}")
-        prefix = "SLOW (accumulating delay) · " if is_slow else "OK · "
-        return prefix + " · ".join(parts), is_slow, queued_now
+        return " · ".join(parts), is_slow, queued_now
 
     def maybe_save(tag="stack"):
         if args.save_min > 0 and stack_count >= args.save_min and live_fits.exists():
