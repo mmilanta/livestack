@@ -376,15 +376,15 @@ class MpvViewer:
             "data": ass,
         })
 
-    def show(self, jpg_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
+    def show(self, img_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
              subtext: str = "", slow: bool = False):
-        if not jpg_path.exists():
+        if not img_path.exists():
             return
         if self.proc is None or self.proc.poll() is not None:
             self.start()
         self.toggle ^= 1
-        slot = self.work_dir / f"display_{self.toggle}.jpg"
-        shutil.copy2(jpg_path, slot)
+        slot = self.work_dir / f"display_{self.toggle}{img_path.suffix}"
+        shutil.copy2(img_path, slot)
         self._send(["loadfile", str(slot), "replace"])
         if osd_text:
             self.set_overlay(osd_text, state=state, title=title or f"Live Stack · {osd_text}",
@@ -431,10 +431,10 @@ def wait_stable(path: Path, timeout: float = 10.0) -> bool:
 
 def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: float,
                   full_res: bool, linked: bool):
-    """Single-pass decode: prepares FITS inside work_dir + stretched candidate JPEG."""
+    """Single-pass decode: prepares FITS inside work_dir + lossless stretched preview PPM."""
     tag = f"in_{int(time.time() * 1000)}_{src.stem}"
     out_fit = work_dir / f"{tag}.fit"
-    out_jpg = work_dir / "candidate.jpg"
+    out_ppm = work_dir / "candidate.ppm"
     is_fits = src.suffix.lower() in FITS_EXTS
     if is_fits:
         out_fit.unlink(missing_ok=True)
@@ -445,12 +445,12 @@ def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: f
         cmd.append("--full-res")
     if linked:
         cmd.append("--linked")
-    cmd += [str(src), str(out_fit), str(out_jpg), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
+    cmd += [str(src), str(out_fit), str(out_ppm), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         print(f"[prepare] error: {res.stderr.strip()}", flush=True)
         return None, None
-    return out_fit, out_jpg
+    return out_fit, out_ppm
 
 
 def render_fits_jpg(src_fits: Path, dst_jpg: Path, width: int, stretch: float, clip: float, linked: bool) -> bool:
@@ -497,16 +497,16 @@ def main():
     g_view.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (0.05-0.50)")
     g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
     g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
-    g_view.add_argument("--width", type=int, default=1920, help="Preview JPEG width in pixels")
+    g_view.add_argument("--width", type=int, default=2560, help="Preview width in pixels (0=full native resolution)")
     g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status text in mpv")
-    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.jpg on disk")
+    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.ppm on disk")
     args = ap.parse_args()
 
     watch_dir = Path(args.dir).expanduser().resolve()
     watch_dir.mkdir(parents=True, exist_ok=True)
     saved_dir = watch_dir / "saved_stacks"
-    live_jpg = watch_dir / "live.jpg"
     work_dir = Path(tempfile.mkdtemp(prefix="livestack_"))
+    live_preview = (watch_dir / "live.ppm") if args.no_view else (work_dir / "live.ppm")
     live_fits = work_dir / "live_stack_00001.fit"
 
     siril = SirilPipe(
@@ -564,8 +564,7 @@ def main():
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             out = saved_dir / f"{tag}_{ts}_{stack_count}f.fit"
             shutil.copy2(live_fits, out)
-            if live_jpg.exists():
-                shutil.copy2(live_jpg, out.with_suffix(".jpg"))
+            render_fits_jpg(live_fits, out.with_suffix(".jpg"), args.width, args.stretch, args.clip, args.linked)
             print(f"[{datetime.now():%H:%M:%S}] Saved stack -> {out}", flush=True)
 
     def prune_rolling():
@@ -635,9 +634,9 @@ def main():
                 stack_count += 1
                 if stack_count == 1:
                     # Frame #1 is identical to cand_jpg — zero extra render needed!
-                    shutil.copy2(cand_jpg, live_jpg)
+                    shutil.copy2(cand_jpg, live_preview)
                 else:
-                    render_fits_jpg(live_fits, live_jpg, args.width, args.stretch, args.clip, args.linked)
+                    render_fits_jpg(live_fits, live_preview, args.width, args.stretch, args.clip, args.linked)
                 siril.prune_temp_fits()
                 proc_s = time.monotonic() - t0
                 sub, is_slow = timing_status(proc_s, frame_mtime, dropped_now)
@@ -645,7 +644,7 @@ def main():
                 osd = f"STACKING: {stack_count} {'frame' if stack_count == 1 else 'frames'}{extra}"
                 if viewer:
                     viewer.show(
-                        live_jpg,
+                        live_preview,
                         osd,
                         state=("stacking" if stack_count >= 2 else "single"),
                         title=f"Live Stack ({stack_count}f){' [SLOW]' if is_slow else ''}",
@@ -669,14 +668,14 @@ def main():
                         )
                     print(f"[{now}] {latest.name} -> SKIPPED ({miss_streak}/{args.max_misses}) | {sub}", flush=True)
                 else:
-                    # IMMEDIATELY push cand_jpg to mpv BEFORE resetting Siril — zero UI wait!
+                    # IMMEDIATELY push lossless preview to mpv BEFORE resetting Siril — zero UI wait!
                     prev = stack_count
-                    shutil.copy2(cand_jpg, live_jpg)
+                    shutil.copy2(cand_jpg, live_preview)
                     ui_dt = time.monotonic() - t0
                     sub_ui, is_slow_ui = timing_status(ui_dt, frame_mtime, dropped_now)
                     if viewer:
                         viewer.show(
-                            live_jpg,
+                            live_preview,
                             f"NEW ANGLE · 1 frame ({latest.name})",
                             state="single",
                             title="Live Stack (1f — reset)",

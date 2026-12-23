@@ -182,6 +182,21 @@ static bool load_raw(const std::string &path, ImageData &img, bool full_res) {
     return true;
 }
 
+static bool write_ppm(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h) {
+    std::string tmp = path + ".tmp";
+    FILE *fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    size_t n = (size_t)w * h * 3;
+    bool ok = (std::fwrite(rgb.data(), 1, n, fp) == n);
+    std::fclose(fp);
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
 static bool write_jpeg(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h, int quality) {
     std::string tmp = path + ".tmp";
     FILE *fp = std::fopen(tmp.c_str(), "wb");
@@ -199,6 +214,9 @@ static bool write_jpeg(const std::string &path, const std::vector<unsigned char>
     cinfo.in_color_space = JCS_RGB;
     jpeg_set_defaults(&cinfo);
     jpeg_set_quality(&cinfo, quality, TRUE);
+    // Disable 4:2:0 chroma subsampling (use 4:4:4) to avoid blocky color artifacts on dark skies
+    cinfo.comp_info[0].h_samp_factor = 1;
+    cinfo.comp_info[0].v_samp_factor = 1;
     jpeg_start_compress(&cinfo, TRUE);
 
     while (cinfo.next_scanline < cinfo.image_height) {
@@ -291,7 +309,10 @@ static bool render_stretched_jpg(const ImageData &img, const std::string &outpat
         }
     }
 
-    return write_jpeg(outpath, rgb, out_w, out_h, 88);
+    if (ends_with_ci(outpath, ".ppm")) {
+        return write_ppm(outpath, rgb, out_w, out_h);
+    }
+    return write_jpeg(outpath, rgb, out_w, out_h, 95);
 }
 
 static bool write_cfa_fits_and_preview(
