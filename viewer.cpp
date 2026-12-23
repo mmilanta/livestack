@@ -213,7 +213,7 @@ private:
 
         QFont f("Monospace", 9);
         p.setFont(f);
-        drawShadowText(p, 18, height() - 16, line, QColor(220, 220, 225, 190));
+        drawShadowText(p, 14, height() - 12, line, QColor(220, 220, 225, 190));
     }
 
     void drawTopLeftHud(QPainter &p) {
@@ -239,7 +239,7 @@ private:
             sub = QString("%1 stars · FWHM %2").arg(stars).arg(fwhm, 0, 'f', 1);
         }
         if (!statusLine.isEmpty()) {
-            sub = sub.isEmpty() ? statusLine : (sub + "  ·  " + statusLine);
+            sub = sub.isEmpty() ? statusLine : (sub + " · " + statusLine);
         }
 
         QFont fTitle("Monospace", 13, QFont::DemiBold);
@@ -247,15 +247,15 @@ private:
         QFontMetrics fmT(fTitle);
         QFontMetrics fmS(fSub);
 
-        int x = 18;
-        int ty = 18 + fmT.ascent();
+        int x = 14;
+        int ty = 10 + fmT.ascent();
         p.setFont(fTitle);
         drawShadowText(p, x, ty, headline, QColor(255, 255, 255));
 
         if (!sub.isEmpty()) {
             p.setFont(fSub);
             QColor subCol = isSlow ? QColor(255, 110, 100) : QColor(230, 230, 235, 210);
-            drawShadowText(p, x, ty + 5 + fmS.ascent(), sub, subCol);
+            drawShadowText(p, x, ty + 3 + fmS.ascent(), sub, subCol);
         }
     }
 
