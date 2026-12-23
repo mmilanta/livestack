@@ -273,9 +273,110 @@ class SirilPipe:
         self.ls_active = False
 
 
+class ImvViewer:
+    """Lightweight Wayland/X11 image viewer (imv) using lossless 16-bit farbfeld (.ff)
+    frames, flicker-free imv-msg hot-reload, and a live shell-expanded status overlay."""
+
+    ext = ".ff"
+
+    def __init__(self, work_dir: Path, show_osd: bool = True):
+        self.work_dir = work_dir
+        self.show_osd = show_osd
+        self.status_file = work_dir / "status.txt"
+        self.conf_file = work_dir / "imv.conf"
+        self.proc = None
+        self.toggle = 0
+
+    def _write_placeholder(self) -> Path:
+        # 640x400 solid black 16-bit farbfeld placeholder so imv opens immediately
+        w, h = 640, 400
+        hdr = b"farbfeld" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
+        px = b"\x00\x00\x00\x00\x00\x00\xff\xff" * (w * h)
+        p = self.work_dir / "waiting.ff"
+        p.write_bytes(hdr + px)
+        return p
+
+    def _write_status(self, text: str, subtext: str = ""):
+        msg = f"{text}   |   {subtext}" if subtext else text
+        tmp = self.status_file.with_suffix(".tmp")
+        tmp.write_text(msg + "\n", encoding="utf-8")
+        tmp.replace(self.status_file)
+
+    def start(self, initial_msg: str = "Waiting for frames..."):
+        self._write_status(initial_msg)
+        placeholder = self._write_placeholder()
+        ovl_flag = "true" if self.show_osd else "false"
+        self.conf_file.write_text(
+            f"[options]\n"
+            f"background = 000000\n"
+            f"scaling_mode = full\n"
+            f"overlay = {ovl_flag}\n"
+            f"overlay_font = Monospace:15\n"
+            f"overlay_text_color = e6d5d3\n"
+            f"overlay_background_color = 080608\n"
+            f"overlay_background_alpha = cc\n"
+            f"overlay_text = $(cat '{self.status_file}')\n"
+            f"title_text = Live Stack — $(cat '{self.status_file}')\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["imv_config"] = str(self.conf_file)
+        self.proc = subprocess.Popen(
+            ["imv", str(placeholder)],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        time.sleep(0.35)
+
+    def _msg(self, *args) -> bool:
+        if self.proc is None or self.proc.poll() is not None:
+            return False
+        res = subprocess.run(
+            ["imv-msg", str(self.proc.pid), *args],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+
+    def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
+        self._write_status(text, subtext)
+        # Re-open current frame? imv refreshes overlay_text on navigation/reload;
+        # toggle overlay twice if needed only on status-only update
+        if self.show_osd and self.proc is not None and self.proc.poll() is None:
+            self._msg("overlay")
+            self._msg("overlay")
+
+    def show(self, img_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
+             subtext: str = "", slow: bool = False):
+        if not img_path.exists():
+            return
+        if self.proc is None or self.proc.poll() is not None:
+            self.start()
+        if osd_text:
+            self._write_status(osd_text, subtext)
+        self.toggle ^= 1
+        slot = self.work_dir / f"display_{self.toggle}{img_path.suffix}"
+        shutil.copy2(img_path, slot)
+        # Load new frame first, switch to it, then close the old one (zero black flash!)
+        if self._msg("open", str(slot)):
+            self._msg("goto", "-1")
+            self._msg("close", "1")
+
+    def close(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self._msg("quit")
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+
+
 class MpvViewer:
     """Opens an mpv window immediately and reloads images cleanly over a PERSISTENT
     JSON IPC socket so the top-left osd-overlay stays permanently visible."""
+
+    ext = ".ppm"
 
     # ASS colors are BGR (&HBBGGRR&)
     COLORS = {
@@ -430,11 +531,11 @@ def wait_stable(path: Path, timeout: float = 10.0) -> bool:
 
 
 def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: float,
-                  full_res: bool, linked: bool):
-    """Single-pass decode: prepares FITS inside work_dir + lossless stretched preview PPM."""
+                  full_res: bool, linked: bool, preview_ext: str = ".ff"):
+    """Single-pass decode: prepares FITS inside work_dir + lossless stretched preview."""
     tag = f"in_{int(time.time() * 1000)}_{src.stem}"
     out_fit = work_dir / f"{tag}.fit"
-    out_ppm = work_dir / "candidate.ppm"
+    out_img = work_dir / f"candidate{preview_ext}"
     is_fits = src.suffix.lower() in FITS_EXTS
     if is_fits:
         out_fit.unlink(missing_ok=True)
@@ -445,12 +546,12 @@ def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: f
         cmd.append("--full-res")
     if linked:
         cmd.append("--linked")
-    cmd += [str(src), str(out_fit), str(out_ppm), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
+    cmd += [str(src), str(out_fit), str(out_img), str(width), f"{stretch:.3f}", f"{clip:.2f}"]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         print(f"[prepare] error: {res.stderr.strip()}", flush=True)
         return None, None
-    return out_fit, out_ppm
+    return out_fit, out_img
 
 
 def render_fits_jpg(src_fits: Path, dst_jpg: Path, width: int, stretch: float, clip: float, linked: bool) -> bool:
@@ -497,17 +598,40 @@ def main():
     g_view.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (0.05-0.50)")
     g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
     g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
+    g_view.add_argument("--viewer", choices=("auto", "imv", "mpv", "none"), default="auto",
+                        help="Live viewer backend (auto prefers imv on Linux, falls back to mpv)")
     g_view.add_argument("--width", type=int, default=2560, help="Preview width in pixels (0=full native resolution)")
-    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status text in mpv")
-    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.ppm on disk")
+    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status overlay")
+    g_view.add_argument("--no-view", action="store_true", help="Alias for --viewer none; only update live.ppm on disk")
     args = ap.parse_args()
 
     watch_dir = Path(args.dir).expanduser().resolve()
     watch_dir.mkdir(parents=True, exist_ok=True)
     saved_dir = watch_dir / "saved_stacks"
     work_dir = Path(tempfile.mkdtemp(prefix="livestack_"))
-    live_preview = (watch_dir / "live.ppm") if args.no_view else (work_dir / "live.ppm")
     live_fits = work_dir / "live_stack_00001.fit"
+
+    viewer_choice = "none" if args.no_view else args.viewer
+    if viewer_choice == "auto":
+        if shutil.which("imv") and shutil.which("imv-msg"):
+            viewer_choice = "imv"
+        elif shutil.which("mpv"):
+            viewer_choice = "mpv"
+        else:
+            viewer_choice = "none"
+
+    if viewer_choice == "imv":
+        viewer = ImvViewer(work_dir, show_osd=(not args.no_osd))
+        preview_ext = viewer.ext
+        live_preview = work_dir / f"live{preview_ext}"
+    elif viewer_choice == "mpv":
+        viewer = MpvViewer(work_dir, show_osd=(not args.no_osd))
+        preview_ext = viewer.ext
+        live_preview = work_dir / f"live{preview_ext}"
+    else:
+        viewer = None
+        preview_ext = ".ppm"
+        live_preview = watch_dir / "live.ppm"
 
     siril = SirilPipe(
         work_dir,
@@ -520,7 +644,6 @@ def main():
         dark=args.dark,
         flat=args.flat,
     )
-    viewer = None if args.no_view else MpvViewer(work_dir, show_osd=(not args.no_osd))
     running = True
 
     def on_sig(sig, frame):
@@ -613,9 +736,10 @@ def main():
             t0 = time.monotonic()
             now = datetime.now().strftime("%H:%M:%S")
 
-            # Single-pass RAW -> FITS + candidate preview JPEG
+            # Single-pass RAW -> FITS + lossless candidate preview
             fits_in, cand_jpg = prepare_frame(
-                latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked
+                latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked,
+                preview_ext=preview_ext,
             )
             if fits_in is None:
                 continue
