@@ -228,19 +228,21 @@ private:
             headline = QString("%1 stacked").arg(stackCount);
         }
 
-        QString queueSuffix;
-        if (isBusy && !incomingName.isEmpty()) {
-            queueSuffix = QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
-        } else if (queuedCount > 0) {
-            queueSuffix = QString(" · %1 in queue").arg(queuedCount);
+        QString statsPart;
+        if (stars > 0) {
+            statsPart = QString(" · %1 stars · FWHM %2").arg(stars).arg(fwhm, 0, 'f', 1);
         }
 
-        QString sub;
-        if (stars > 0) {
-            sub = QString("%1 stars · FWHM %2").arg(stars).arg(fwhm, 0, 'f', 1);
-        }
+        QString ratePart;
         if (!statusLine.isEmpty()) {
-            sub = sub.isEmpty() ? statusLine : (sub + " · " + statusLine);
+            ratePart = " · " + statusLine;
+        }
+
+        QString queuePart;
+        if (isBusy && !incomingName.isEmpty()) {
+            queuePart = QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
+        } else if (queuedCount > 0) {
+            queuePart = QString(" · %1 in queue").arg(queuedCount);
         }
 
         QFont fTitle("Monospace", 13, QFont::DemiBold);
@@ -252,16 +254,20 @@ private:
         int ty = 10 + fmT.ascent();
         p.setFont(fTitle);
         drawShadowText(p, x, ty, headline, QColor(255, 255, 255));
+        x += fmT.horizontalAdvance(headline) + 2;
 
-        if (!queueSuffix.isEmpty()) {
-            p.setFont(fSub);
-            drawShadowText(p, x + fmT.horizontalAdvance(headline) + 2, ty, queueSuffix, QColor(220, 220, 226, 210));
+        p.setFont(fSub);
+        QColor muted(220, 220, 226, 210);
+        if (!statsPart.isEmpty()) {
+            drawShadowText(p, x, ty, statsPart, muted);
+            x += fmS.horizontalAdvance(statsPart);
         }
-
-        if (!sub.isEmpty()) {
-            p.setFont(fSub);
-            QColor subCol = isSlow ? QColor(255, 110, 100) : QColor(230, 230, 235, 210);
-            drawShadowText(p, x, ty + 3 + fmS.ascent(), sub, subCol);
+        if (!ratePart.isEmpty()) {
+            drawShadowText(p, x, ty, ratePart, isSlow ? QColor(255, 110, 100) : muted);
+            x += fmS.horizontalAdvance(ratePart);
+        }
+        if (!queuePart.isEmpty()) {
+            drawShadowText(p, x, ty, queuePart, muted);
         }
     }
 
