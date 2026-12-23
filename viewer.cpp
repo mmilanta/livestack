@@ -8,7 +8,6 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPixmap>
 #include <QPointF>
 #include <QSocketNotifier>
@@ -211,6 +210,13 @@ private:
         update();
     }
 
+    void drawShadowText(QPainter &p, int x, int y, const QString &text, const QColor &col) {
+        p.setPen(QColor(0, 0, 0, 210));
+        p.drawText(x + 1, y + 1, text);
+        p.setPen(col);
+        p.drawText(x, y, text);
+    }
+
     void drawShortcutHint(QPainter &p) {
         QString tone;
         if (std::fabs(brightness) >= 1e-4 || std::fabs(contrast - 1.0) >= 1e-4) {
@@ -223,37 +229,23 @@ private:
 
         QFont f("Monospace", 9);
         QFontMetrics fm(f);
-        int padX = 12, padY = 8;
-        int w = std::max(fm.horizontalAdvance(line1), fm.horizontalAdvance(line2)) + padX * 2;
-        int h = fm.height() * 2 + 4 + padY * 2;
-        QRectF box(16, height() - h - 16, w, h);
-
-        QPainterPath path;
-        path.addRoundedRect(box, 9, 9);
-        p.fillPath(path, QColor(12, 12, 16, 185));
-        p.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
-        p.drawPath(path);
-
         p.setFont(f);
-        p.setPen(QColor(170, 170, 180));
-        p.drawText((int)(box.left() + padX), (int)(box.top() + padY + fm.ascent()), line1);
-        p.drawText((int)(box.left() + padX), (int)(box.top() + padY + fm.height() + 4 + fm.ascent()), line2);
+        int y2 = height() - 16;
+        int y1 = y2 - fm.height() - 3;
+        drawShadowText(p, 18, y1, line1, QColor(220, 220, 225, 190));
+        drawShadowText(p, 18, y2, line2, QColor(220, 220, 225, 190));
     }
 
     void drawTopLeftHud(QPainter &p) {
         QString headline;
-        QColor dotColor(140, 140, 150);
         if (stackCount <= 0 && mainPixmap.isNull()) {
-            headline = "Waiting for images";
+            headline = "Waiting for images…";
         } else if (stackCount <= 0) {
-            headline = "Live raw (0 stacked)";
-            dotColor = QColor(235, 95, 85);
+            headline = "0 stacked (live raw)";
         } else if (stackCount == 1) {
             headline = wasReset ? "1 stacked · new angle" : "1 stacked";
-            dotColor = QColor(245, 180, 75);
         } else {
             headline = QString("%1 stacked").arg(stackCount);
-            dotColor = QColor(95, 215, 125);
         }
 
         QString sub;
@@ -264,41 +256,20 @@ private:
             sub = sub.isEmpty() ? statusLine : (sub + "  ·  " + statusLine);
         }
 
-        QFont fTitle("Monospace", 12, QFont::DemiBold);
+        QFont fTitle("Monospace", 13, QFont::DemiBold);
         QFont fSub("Monospace", 9);
         QFontMetrics fmT(fTitle);
         QFontMetrics fmS(fSub);
 
-        int padX = 14, padY = 10;
-        int dotD = 9;
-        int textW = fmT.horizontalAdvance(headline);
-        if (!sub.isEmpty()) textW = std::max(textW, fmS.horizontalAdvance(sub));
-        int boxW = padX * 2 + dotD + 10 + textW;
-        int boxH = padY * 2 + fmT.height() + (sub.isEmpty() ? 0 : (4 + fmS.height()));
-
-        QRectF box(16, 16, boxW, boxH);
-        QPainterPath path;
-        path.addRoundedRect(box, 10, 10);
-        p.fillPath(path, QColor(12, 12, 16, 210));
-        p.setPen(QPen(isSlow ? QColor(235, 85, 75, 180) : QColor(255, 255, 255, 35), 1.0));
-        p.drawPath(path);
-
-        // Status dot
-        p.setPen(Qt::NoPen);
-        p.setBrush(dotColor);
-        p.drawEllipse(QPointF(box.left() + padX + dotD * 0.5, box.top() + padY + fmT.ascent() * 0.55),
-                      dotD * 0.5, dotD * 0.5);
-
-        int tx = (int)(box.left() + padX + dotD + 10);
-        int ty = (int)(box.top() + padY + fmT.ascent());
+        int x = 18;
+        int ty = 18 + fmT.ascent();
         p.setFont(fTitle);
-        p.setPen(QColor(242, 240, 245));
-        p.drawText(tx, ty, headline);
+        drawShadowText(p, x, ty, headline, QColor(255, 255, 255));
 
         if (!sub.isEmpty()) {
             p.setFont(fSub);
-            p.setPen(isSlow ? QColor(245, 115, 105) : QColor(168, 168, 178));
-            p.drawText(tx, ty + 4 + fmS.ascent(), sub);
+            QColor subCol = isSlow ? QColor(255, 110, 100) : QColor(230, 230, 235, 210);
+            drawShadowText(p, x, ty + 5 + fmS.ascent(), sub, subCol);
         }
     }
 
@@ -308,34 +279,14 @@ private:
 
         QFont f("Monospace", 10, QFont::DemiBold);
         QFontMetrics fm(f);
-        int padX = 14, padY = 9, dotD = 8;
-        int boxW = padX * 2 + dotD + 10 + fm.horizontalAdvance(label);
-        int boxH = padY * 2 + fm.height();
-
-        QRectF pill(width() - boxW - 16, height() - boxH - 16, boxW, boxH);
-        QPainterPath path;
-        path.addRoundedRect(pill, 9, 9);
-        p.fillPath(path, QColor(14, 14, 19, 220));
+        int textW = fm.horizontalAdvance(label);
+        int x = width() - textW - 20;
+        int y = height() - 18;
 
         double pulse = 0.5 + 0.5 * std::sin(pulsePhase);
-        QColor accent(95, 215, 125);
-        QColor borderCol = accent;
-        borderCol.setAlpha((int)(100 + 120 * pulse));
-        p.setPen(QPen(borderCol, 1.3));
-        p.drawPath(path);
-
-        QColor dotCol = accent;
-        dotCol.setAlpha((int)(120 + 135 * pulse));
-        p.setPen(Qt::NoPen);
-        p.setBrush(dotCol);
-        p.drawEllipse(QPointF(pill.left() + padX + dotD * 0.5, pill.center().y()),
-                      dotD * 0.5, dotD * 0.5);
-
+        QColor col(255, 255, 255, (int)(160 + 95 * pulse));
         p.setFont(f);
-        p.setPen(QColor(242, 242, 246));
-        p.drawText((int)(pill.left() + padX + dotD + 10),
-                   (int)(pill.top() + padY + fm.ascent()),
-                   label);
+        drawShadowText(p, x, y, label, col);
     }
 
     void readStdin() {
