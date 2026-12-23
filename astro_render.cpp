@@ -182,25 +182,6 @@ static bool load_raw(const std::string &path, ImageData &img, bool full_res) {
     return true;
 }
 
-static bool write_farbfeld(const std::string &path, const std::vector<uint16_t> &rgba16_be, int w, int h) {
-    std::string tmp = path + ".tmp";
-    FILE *fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-    unsigned char hdr[16] = {'f','a','r','b','f','e','l','d', 0,0,0,0, 0,0,0,0};
-    uint32_t uw = (uint32_t)w, uh = (uint32_t)h;
-    hdr[8]  = (uw >> 24) & 0xFF; hdr[9]  = (uw >> 16) & 0xFF; hdr[10] = (uw >> 8) & 0xFF; hdr[11] = uw & 0xFF;
-    hdr[12] = (uh >> 24) & 0xFF; hdr[13] = (uh >> 16) & 0xFF; hdr[14] = (uh >> 8) & 0xFF; hdr[15] = uh & 0xFF;
-    bool ok = (std::fwrite(hdr, 1, 16, fp) == 16);
-    size_t nbytes = rgba16_be.size() * sizeof(uint16_t);
-    if (ok) ok = (std::fwrite(rgba16_be.data(), 1, nbytes, fp) == nbytes);
-    std::fclose(fp);
-    if (!ok) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
-}
-
 static bool write_ppm(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h) {
     std::string tmp = path + ".tmp";
     FILE *fp = std::fopen(tmp.c_str(), "wb");
@@ -305,34 +286,6 @@ static bool render_stretched_jpg(const ImageData &img, const std::string &outpat
             shadows[ch] = s;
             midtones[ch] = m;
         }
-    }
-
-    if (ends_with_ci(outpath, ".ff")) {
-        // True 16-bit lossless big-endian RGBA farbfeld for imv (zero banding, zero compression)
-        auto bswap16 = [](uint16_t v) -> uint16_t { return (uint16_t)((v << 8) | (v >> 8)); };
-        std::vector<uint16_t> rgba(out_n * 4);
-        #pragma omp parallel for schedule(static)
-        for (long long i = 0; i < (long long)out_n; ++i) {
-            if (img.c == 3) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    float s = shadows[ch];
-                    float v = (ds[ch][i] - s) / std::max(1e-6f, 1.0f - s);
-                    v = mtf(v, midtones[ch]);
-                    uint16_t u = (uint16_t)(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f);
-                    rgba[i * 4 + ch] = bswap16(u);
-                }
-            } else {
-                float s = shadows[0];
-                float v = (ds[0][i] - s) / std::max(1e-6f, 1.0f - s);
-                v = mtf(v, midtones[0]);
-                uint16_t u = bswap16((uint16_t)(std::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f));
-                rgba[i * 4 + 0] = u;
-                rgba[i * 4 + 1] = u;
-                rgba[i * 4 + 2] = u;
-            }
-            rgba[i * 4 + 3] = 0xFFFF;
-        }
-        return write_farbfeld(outpath, rgba, out_w, out_h);
     }
 
     std::vector<unsigned char> rgb(out_n * 3);

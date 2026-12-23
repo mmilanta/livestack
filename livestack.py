@@ -273,114 +273,9 @@ class SirilPipe:
         self.ls_active = False
 
 
-class ImvViewer:
-    """Lightweight Wayland/X11 image viewer (imv) using two ping-pong lossless
-    16-bit farbfeld (.ff) slots, imv-msg goto hot-reload, and a live status overlay."""
-
-    ext = ".ff"
-
-    def __init__(self, work_dir: Path, show_osd: bool = True):
-        self.work_dir = work_dir
-        self.show_osd = show_osd
-        self.status_file = work_dir / "status.txt"
-        self.conf_file = work_dir / "imv.conf"
-        self.slots = [work_dir / "display_0.ff", work_dir / "display_1.ff"]
-        self.proc = None
-        self.active = 0  # index into self.slots (0 -> imv index 1, 1 -> imv index 2)
-
-    def _write_placeholder(self, path: Path):
-        w, h = 640, 400
-        hdr = b"farbfeld" + w.to_bytes(4, "big") + h.to_bytes(4, "big")
-        px = b"\x00\x00\x00\x00\x00\x00\xff\xff" * (w * h)
-        path.write_bytes(hdr + px)
-
-    def _write_status(self, text: str, subtext: str = ""):
-        msg = f"{text}   |   {subtext}" if subtext else text
-        tmp = self.status_file.with_suffix(".tmp")
-        tmp.write_text(msg + "\n", encoding="utf-8")
-        tmp.replace(self.status_file)
-
-    def start(self, initial_msg: str = "Waiting for frames..."):
-        self._write_status(initial_msg)
-        for s in self.slots:
-            self._write_placeholder(s)
-        self.active = 0
-        ovl_flag = "true" if self.show_osd else "false"
-        self.conf_file.write_text(
-            f"[options]\n"
-            f"background = 000000\n"
-            f"scaling_mode = full\n"
-            f"overlay = {ovl_flag}\n"
-            f"overlay_font = Monospace:15\n"
-            f"overlay_text_color = e6d5d3\n"
-            f"overlay_background_color = 080608\n"
-            f"overlay_background_alpha = cc\n"
-            f"overlay_text = $(cat '{self.status_file}')\n"
-            f"title_text = Live Stack — $(cat '{self.status_file}')\n",
-            encoding="utf-8",
-        )
-        env = dict(os.environ)
-        env["imv_config"] = str(self.conf_file)
-        # Launch with 2 permanent ping-pong slots (avoids imv 5.0.1 `close` segfault!)
-        self.proc = subprocess.Popen(
-            ["imv", str(self.slots[0]), str(self.slots[1])],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(0.4)
-
-    def _msg(self, *args) -> bool:
-        if self.proc is None or self.proc.poll() is not None:
-            return False
-        res = subprocess.run(
-            ["imv-msg", str(self.proc.pid), *args],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return res.returncode == 0
-
-    def set_overlay(self, text: str, state: str = "stacking", title: str = None, subtext: str = "", slow: bool = False):
-        self._write_status(text, subtext)
-        # Copy active image to inactive slot and jump so imv re-evaluates overlay_text
-        if self.proc is not None and self.proc.poll() is None:
-            nxt = self.active ^ 1
-            if self.slots[self.active].exists():
-                tmp = self.slots[nxt].with_suffix(".tmp")
-                shutil.copy2(self.slots[self.active], tmp)
-                tmp.replace(self.slots[nxt])
-                self.active = nxt
-                self._msg("goto", str(self.active + 1))
-
-    def show(self, img_path: Path, osd_text: str = "", state: str = "stacking", title: str = None,
-             subtext: str = "", slow: bool = False):
-        if not img_path.exists():
-            return
-        if self.proc is None or self.proc.poll() is not None:
-            self.start()
-        if osd_text:
-            self._write_status(osd_text, subtext)
-        nxt = self.active ^ 1
-        tmp = self.slots[nxt].with_suffix(".tmp")
-        shutil.copy2(img_path, tmp)
-        tmp.replace(self.slots[nxt])
-        self.active = nxt
-        self._msg("goto", str(self.active + 1))
-
-    def close(self):
-        if self.proc is not None and self.proc.poll() is None:
-            self._msg("quit")
-            try:
-                self.proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.proc.terminate()
-
-
 class MpvViewer:
     """Opens an mpv window immediately and reloads images cleanly over a PERSISTENT
     JSON IPC socket so the top-left osd-overlay stays permanently visible."""
-
-    ext = ".ppm"
 
     # ASS colors are BGR (&HBBGGRR&)
     COLORS = {
@@ -535,11 +430,11 @@ def wait_stable(path: Path, timeout: float = 10.0) -> bool:
 
 
 def prepare_frame(src: Path, work_dir: Path, width: int, stretch: float, clip: float,
-                  full_res: bool, linked: bool, preview_ext: str = ".ff"):
-    """Single-pass decode: prepares FITS inside work_dir + lossless stretched preview."""
+                  full_res: bool, linked: bool):
+    """Single-pass decode: prepares FITS inside work_dir + lossless stretched preview PPM."""
     tag = f"in_{int(time.time() * 1000)}_{src.stem}"
     out_fit = work_dir / f"{tag}.fit"
-    out_img = work_dir / f"candidate{preview_ext}"
+    out_img = work_dir / "candidate.ppm"
     is_fits = src.suffix.lower() in FITS_EXTS
     if is_fits:
         out_fit.unlink(missing_ok=True)
@@ -602,11 +497,9 @@ def main():
     g_view.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (0.05-0.50)")
     g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
     g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
-    g_view.add_argument("--viewer", choices=("auto", "imv", "mpv", "none"), default="auto",
-                        help="Live viewer backend (auto prefers imv on Linux, falls back to mpv)")
     g_view.add_argument("--width", type=int, default=2560, help="Preview width in pixels (0=full native resolution)")
-    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status overlay")
-    g_view.add_argument("--no-view", action="store_true", help="Alias for --viewer none; only update live.ppm on disk")
+    g_view.add_argument("--no-osd", action="store_true", help="Hide on-screen status overlay in mpv")
+    g_view.add_argument("--no-view", action="store_true", help="Do not open mpv; only update live.ppm on disk")
     args = ap.parse_args()
 
     watch_dir = Path(args.dir).expanduser().resolve()
@@ -614,28 +507,8 @@ def main():
     saved_dir = watch_dir / "saved_stacks"
     work_dir = Path(tempfile.mkdtemp(prefix="livestack_"))
     live_fits = work_dir / "live_stack_00001.fit"
-
-    viewer_choice = "none" if args.no_view else args.viewer
-    if viewer_choice == "auto":
-        if shutil.which("imv") and shutil.which("imv-msg"):
-            viewer_choice = "imv"
-        elif shutil.which("mpv"):
-            viewer_choice = "mpv"
-        else:
-            viewer_choice = "none"
-
-    if viewer_choice == "imv":
-        viewer = ImvViewer(work_dir, show_osd=(not args.no_osd))
-        preview_ext = viewer.ext
-        live_preview = work_dir / f"live{preview_ext}"
-    elif viewer_choice == "mpv":
-        viewer = MpvViewer(work_dir, show_osd=(not args.no_osd))
-        preview_ext = viewer.ext
-        live_preview = work_dir / f"live{preview_ext}"
-    else:
-        viewer = None
-        preview_ext = ".ppm"
-        live_preview = watch_dir / "live.ppm"
+    live_preview = (watch_dir / "live.ppm") if args.no_view else (work_dir / "live.ppm")
+    viewer = None if args.no_view else MpvViewer(work_dir, show_osd=(not args.no_osd))
 
     siril = SirilPipe(
         work_dir,
@@ -742,8 +615,7 @@ def main():
 
             # Single-pass RAW -> FITS + lossless candidate preview
             fits_in, cand_jpg = prepare_frame(
-                latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked,
-                preview_ext=preview_ext,
+                latest, work_dir, args.width, args.stretch, args.clip, args.full_res, args.linked
             )
             if fits_in is None:
                 continue

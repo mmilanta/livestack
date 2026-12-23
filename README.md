@@ -1,13 +1,13 @@
 # LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher for any RAW DSLR, mirrorless, or astro FITS camera, powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and **`imv`** (with automatic **`mpv`** fallback on macOS).
+Minimal, low-latency auto-resetting live-stacking folder watcher for any RAW DSLR, mirrorless, or astro FITS camera, powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and **`mpv`** (lossless RGB display).
 
-- **Camera stays still:** Siril aligns and stacks each incoming RAW (`.nef`, `.cr2`, `.cr3`, `.arw`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`) or `.fit`/`.fits` frame at full native sensor quality and updates `imv` (true 16-bit lossless `.ff`) or `mpv` (lossless `.ppm`) with a persistent frame counter and lag indicator.
-- **Camera moves / match fails:** Immediately displays the new frame, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
+- **Camera stays still:** Siril aligns and stacks each incoming RAW (`.nef`, `.cr2`, `.cr3`, `.arw`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`) or `.fit`/`.fits` frame at full native sensor quality and updates `mpv` (uncompressed lossless `.ppm`) with a persistent frame counter and lag indicator.
+- **Camera moves / match fails:** Immediately displays the new frame in `mpv`, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
 
 ## Dependencies
 
-- **Arch / Omarchy Linux:** `gphoto2`, `siril` (with `libraw`), `imv` (and/or `mpv`), `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
+- **Arch / Omarchy Linux:** `gphoto2`, `siril` (with `libraw`), `mpv`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3`
 - **macOS (Homebrew):**
   ```bash
   brew install gphoto2 mpv cfitsio libraw jpeg-turbo pkg-config
@@ -54,14 +54,11 @@ gphoto2 --stdout --capture-movie | mpv \
 
 ## 2. Live-Stacking Stream Mode (Auto-Resetting Night Vision)
 
-### Terminal 1 — Start the folder watcher (`imv` opens immediately on Linux, `mpv` on macOS)
+### Terminal 1 — Start the folder watcher (`mpv` opens immediately)
 
 ```bash
 ./livestack ~/Documents/astro/stream
 ```
-
-**`imv` controls:** `+` / `-` zoom · Arrow keys / `hjkl` pan · `r` reset view · `f` fullscreen · `d` toggle overlay · `q` quit.
-*(Switch viewer anytime with `--viewer imv`, `--viewer mpv`, or `--viewer none`.)*
 
 Or streaming directly to an external SSD (Siril's heavy temp files stay in `/tmp`, capped at ~450 MB):
 ```bash
@@ -97,7 +94,7 @@ gphoto2 \
 - **Siril stacking:** `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount), `--32bits`
 - **Star detection:** `--sigma 3.5`, `--radius 5`, `--roundness 0.4`, `--relax`
 - **Reset & buffer:** `--max-misses 1`, `--max-frames 0`, `--save-min 3`, `--rolling 0`, `--existing`
-- **Stretch & viewer:** `--viewer auto|imv|mpv|none`, `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full res), `--no-osd`, `--no-view`
+- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full res), `--no-osd`, `--no-view`
 
 ---
 
