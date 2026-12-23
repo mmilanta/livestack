@@ -331,8 +331,8 @@ class QtViewer:
             "reset": reset,
         })
 
-    def notify_idle(self, status: str = "", slow: bool = False, queued: int = 0):
-        self._send({"type": "idle", "status": status, "slow": slow, "queued": queued})
+    def notify_idle(self, status: str = "", slow: bool = False, queued: int = 0, missed: bool = False):
+        self._send({"type": "idle", "status": status, "slow": slow, "queued": queued, "missed": missed})
 
     def close(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -620,6 +620,7 @@ def main():
                             status=f"skipped ({miss_streak}/{args.max_misses}) · {sub}",
                             slow=is_slow,
                             queued=q_now,
+                            missed=True,
                         )
                     print(f"[{now}] {latest.name} -> SKIPPED ({miss_streak}/{args.max_misses}) | {sub}", flush=True)
                 else:

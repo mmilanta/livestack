@@ -218,14 +218,17 @@ private:
 
     void drawTopLeftHud(QPainter &p) {
         QString headline;
+        QColor headCol(240, 240, 245);
         if (stackCount <= 0 && mainPixmap.isNull() && !isBusy) {
             headline = "Waiting for images…";
-        } else if (stackCount <= 0) {
-            headline = "0 stacked";
-        } else if (stackCount == 1) {
-            headline = wasReset ? "1 stacked · new angle" : "1 stacked";
+        } else if (wasMiss) {
+            headline = (stackCount > 0)
+                ? QString("%1 stacked · miss").arg(stackCount)
+                : "0 stacked · miss";
+            headCol = QColor(255, 100, 95);
         } else {
             headline = QString("%1 stacked").arg(stackCount);
+            if (stackCount >= 1) headCol = QColor(100, 225, 130);
         }
 
         QString statsPart;
@@ -245,16 +248,16 @@ private:
             queuePart = QString(" · %1 in queue").arg(queuedCount);
         }
 
-        QFont fTitle("Monospace", 13, QFont::DemiBold);
+        QFont fHud("Monospace", 9, QFont::DemiBold);
         QFont fSub("Monospace", 9);
-        QFontMetrics fmT(fTitle);
+        QFontMetrics fmH(fHud);
         QFontMetrics fmS(fSub);
 
         int x = 14;
-        int ty = 10 + fmT.ascent();
-        p.setFont(fTitle);
-        drawShadowText(p, x, ty, headline, QColor(255, 255, 255));
-        x += fmT.horizontalAdvance(headline) + 2;
+        int ty = 10 + fmH.ascent();
+        p.setFont(fHud);
+        drawShadowText(p, x, ty, headline, headCol);
+        x += fmH.horizontalAdvance(headline);
 
         p.setFont(fSub);
         QColor muted(220, 220, 226, 210);
@@ -319,7 +322,7 @@ private:
             fwhm = o.value("fwhm").toDouble();
             statusLine = o.value("status").toString();
             isSlow = o.value("slow").toBool();
-            wasReset = o.value("reset").toBool();
+            wasMiss = o.value("reset").toBool() || o.value("missed").toBool();
 
             QString imgPath = o.value("image").toString();
             if (!imgPath.isEmpty()) {
@@ -338,6 +341,7 @@ private:
             isBusy = false;
             incomingName.clear();
             queuedCount = o.value("queued").toInt(0);
+            if (o.contains("missed")) wasMiss = o.value("missed").toBool();
             if (o.contains("status")) statusLine = o.value("status").toString();
             if (o.contains("slow")) isSlow = o.value("slow").toBool();
             update();
@@ -358,7 +362,7 @@ private:
     int stars = 0;
     double fwhm = 0.0;
     bool isSlow = false;
-    bool wasReset = false;
+    bool wasMiss = false;
     bool isBusy = false;
     bool showHud = true;
 
