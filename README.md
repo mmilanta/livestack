@@ -212,3 +212,7 @@ gphoto2 \
 
 1. Open **Siril** and run `cd ~/Documents/astro/session1` in the bottom command bar.
 2. Run **Scripts → `OSC_Preprocessing`** (calibrates with `darks`/`biases`/`flats`, debayers, aligns, sigma-clips, and saves `result.fit`).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
