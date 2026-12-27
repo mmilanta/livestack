@@ -6,7 +6,7 @@ else
   OMP_FLAGS := -fopenmp
 endif
 
-CXXFLAGS ?= -O3 -std=c++17 -Wall -Wextra $(OMP_FLAGS)
+CXXFLAGS ?= -O3 -march=native -fno-math-errno -std=c++17 -Wall -Wextra $(OMP_FLAGS)
 PKG_FLAGS := $(shell pkg-config --cflags --libs cfitsio libraw)
 QT_FLAGS  := $(shell pkg-config --cflags --libs Qt6Widgets)
 OPENCV    := $(shell pkg-config --exists opencv5 && echo opencv5 || echo opencv4)
