@@ -88,7 +88,7 @@ Stacking:
   --flat FLAT           Master flat FITS file for live calibration
   --shift-only          Shift-only alignment (faster on EQ mount)
   --quality-filter      Reject frames with degraded FWHM (>1.35x median) or
-                        <50% star count (toggle live with X in viewer)
+                        <50% star count (toggle live with F in viewer)
 
 Reset & file handling:
   --max-misses N        After N consecutive misses, show the latest frame and
@@ -416,7 +416,7 @@ static void run_worker(const Config &cfg, Calibration &calibration,
     };
 
     std::cout << "Ready. Take pictures into the folder ("
-              << (win ? "R reset stack, S stretch, X filter, 0 reset, " : "")
+              << (win ? "[R]eset stack, [S]tretch, [F]ilter, [0] Reset, " : "")
               << "Ctrl+C to quit)." << std::endl;
 
     while (g_running) {

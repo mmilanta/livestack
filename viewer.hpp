@@ -12,6 +12,7 @@
 #include <QPixmap>
 #include <QPointF>
 #include <QString>
+#include <QStringList>
 #include <QWheelEvent>
 #include <QWidget>
 
@@ -192,7 +193,7 @@ protected:
             case Qt::Key_Escape:
                 close();
                 break;
-            case Qt::Key_F:
+            case Qt::Key_Space:
                 resetView();
                 break;
             case Qt::Key_R:
@@ -201,7 +202,7 @@ protected:
             case Qt::Key_S:
                 if (!e->isAutoRepeat()) cycleStretchMode();
                 break;
-            case Qt::Key_X:
+            case Qt::Key_F:
                 if (!e->isAutoRepeat()) toggleQualityFilter();
                 break;
             case Qt::Key_H:
@@ -317,14 +318,16 @@ private:
     }
 
     void drawShortcutHint(QPainter &p) {
-        QString badges = QString("  [%1]").arg(stretch_mode_name(stretchMode));
-        if (qualityFilter) badges += "  [Filter]";
+        QStringList state;
+        state << stretch_mode_name(stretchMode);
+        if (qualityFilter) state << "Filter";
         if (std::fabs(brightness) >= 1e-4 || std::fabs(contrast - 1.0) >= 1e-4) {
-            badges += QString("  [C:%1% B:%2%]")
-                          .arg((int)std::lround(contrast * 100))
-                          .arg((int)std::lround(brightness * 100));
+            state << QString("C:%1% B:%2%")
+                         .arg((int)std::lround(contrast * 100))
+                         .arg((int)std::lround(brightness * 100));
         }
-        QString line = "F Fit · R Reset stack · S Stretch · X Filter · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + badges;
+        QString line = "[R]eset stack · [S]tretch · [F]ilter · [1/2] Contrast · [3/4] Bright · [0] Reset · [Space] Fit · [H]UD · [Q]uit   ("
+                       + state.join(", ") + ")";
 
         QFont f("Monospace", 9);
         p.setFont(f);
