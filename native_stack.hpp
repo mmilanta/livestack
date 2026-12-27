@@ -2,35 +2,95 @@
 
 #include "alignment.hpp"
 #include "astro_render.hpp"
+#include <cstdint>
 
 struct LiveStack {
     ImageData mean;
-    std::vector<unsigned> weights;
+    std::vector<uint16_t> weights;
     Stars reference;
     int count = 0, misses = 0;
     double exposure = 0;
+
+    static void clamp_interval(double p0, double step, double hi_val, int &x_lo, int &x_hi) {
+        if (std::abs(step) < 1e-12) {
+            if (p0 < 0.0 || p0 > hi_val) x_hi = x_lo;
+            return;
+        }
+        double a = -p0 / step;
+        double b = (hi_val - p0) / step;
+        if (a > b) std::swap(a, b);
+        int lo = int(std::ceil(a)) - 1;
+        int hi = int(std::floor(b)) + 2;
+        if (lo > x_lo) x_lo = lo;
+        if (hi < x_hi) x_hi = hi;
+    }
 
     // Sample the original incoming frame once. Count valid contributions
     // separately at each pixel so rotating corners never introduce black data.
     void integrate(const ImageData &img, const Alignment &a) {
         const int w = img.w, h = img.h;
+        const double w1 = w - 1, h1 = h - 1;
+        const int w2 = w - 2, h2 = h - 2;
+
+        std::vector<float> inv_w(size_t(std::min(count + 2, 65535)) + 1);
+        for (size_t k = 1; k < inv_w.size(); ++k) inv_w[k] = 1.f / float(k);
+
+        const float *__restrict s0 = img.planes[0].data();
+        const float *__restrict s1 = img.planes[1].data();
+        const float *__restrict s2 = img.planes[2].data();
+        float *__restrict m0 = mean.planes[0].data();
+        float *__restrict m1 = mean.planes[1].data();
+        float *__restrict m2 = mean.planes[2].data();
+        uint16_t *__restrict wts = weights.data();
+
         #pragma omp parallel for schedule(static)
         for (int y = 0; y < h; ++y) {
-            auto start = a.map({0., double(y)});
-            for (int x = 0; x < w; ++x) {
-                double u = start.x + a.c*x, v = start.y + a.s*x;
-                if (u < 0 || v < 0 || u > w-1 || v > h-1) continue;
-                int ix = std::min(int(u),w-2), iy = std::min(int(v),h-2);
-                float fx = u-ix, fy = v-iy;
-                int i = y*w+x;
-                float alpha = 1.f / ++weights[i];
-                for (int ch = 0; ch < 3; ++ch) {
-                    const float *p = img.planes[ch].data() + iy*w+ix;
-                    float value = (p[0]*(1-fx)+p[1]*fx)*(1-fy)
-                                + (p[w]*(1-fx)+p[w+1]*fx)*fy;
-                    float &out = mean.planes[ch][i];
-                    out += (value-out)*alpha;
-                }
+            const auto start = a.map({0., double(y)});
+            int x_lo = 0, x_hi = w;
+            clamp_interval(start.x, a.c, w1, x_lo, x_hi);
+            clamp_interval(start.y, a.s, h1, x_lo, x_hi);
+            while (x_lo < x_hi) {
+                double u = start.x + a.c * x_lo, v = start.y + a.s * x_lo;
+                if (u >= 0.0 && v >= 0.0 && u <= w1 && v <= h1) break;
+                ++x_lo;
+            }
+            while (x_hi > x_lo) {
+                double u = start.x + a.c * (x_hi - 1), v = start.y + a.s * (x_hi - 1);
+                if (u >= 0.0 && v >= 0.0 && u <= w1 && v <= h1) break;
+                --x_hi;
+            }
+            if (x_lo >= x_hi) continue;
+
+            const size_t row = size_t(y) * w;
+            float *__restrict d0 = m0 + row;
+            float *__restrict d1 = m1 + row;
+            float *__restrict d2 = m2 + row;
+            uint16_t *__restrict wrow = wts + row;
+
+            for (int x = x_lo; x < x_hi; ++x) {
+                const double u = start.x + a.c * x;
+                const double v = start.y + a.s * x;
+                const int ix = std::min(int(u), w2);
+                const int iy = std::min(int(v), h2);
+                const float fx = float(u - ix), fy = float(v - iy);
+                const float ifx = 1.f - fx, ify = 1.f - fy;
+                const float w00 = ifx * ify, w01 = fx * ify;
+                const float w10 = ifx * fy,  w11 = fx * fy;
+
+                uint16_t nw = wrow[x] < 65535 ? uint16_t(wrow[x] + 1) : uint16_t(65535);
+                wrow[x] = nw;
+                const float alpha = inv_w[nw];
+
+                const size_t off0 = size_t(iy) * w + ix;
+                const size_t off1 = off0 + w;
+
+                const float v0 = s0[off0]*w00 + s0[off0+1]*w01 + s0[off1]*w10 + s0[off1+1]*w11;
+                const float v1 = s1[off0]*w00 + s1[off0+1]*w01 + s1[off1]*w10 + s1[off1+1]*w11;
+                const float v2 = s2[off0]*w00 + s2[off0+1]*w01 + s2[off1]*w10 + s2[off1+1]*w11;
+
+                d0[x] += (v0 - d0[x]) * alpha;
+                d1[x] += (v1 - d1[x]) * alpha;
+                d2[x] += (v2 - d2[x]) * alpha;
             }
         }
     }
