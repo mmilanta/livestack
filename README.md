@@ -81,7 +81,7 @@ Bin 2×2 or 4×4 pixels together for faster stacking and lower memory usage:
 ```
 
 **Viewer shortcuts (also shown in the bottom-left corner):**
-- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit · `R` reset stack · `S` cycle stretch (`MTF` / `Asinh` / `Log` / `Linear`)
+- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit · `R` reset stack · `S` cycle stretch (`MTF` / `Asinh` / `Log` / `Linear`) · `X` toggle quality filter
 - `1` / `2` contrast · `3` / `4` brightness · `0` reset tone & stretch
 - `H` toggle HUD · `Q` / `Esc` quit
 
@@ -137,7 +137,7 @@ gphoto2 \
 
 ### `livestack` CLI Options (`./livestack --help`)
 
-- **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount)
+- **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount), `--quality-filter` (reject soft/cloudy frames, toggle with `X`)
 - **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
 - **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--stretch-mode mtf|asinh|log|linear`, `--no-view`
 

@@ -24,11 +24,15 @@ class LiveStackWindow : public QWidget {
 public:
     explicit LiveStackWindow(std::function<void()> onReset = {},
                              std::function<void(StretchMode)> onStretchChanged = {},
-                             StretchMode initialStretch = StretchMode::MTF)
+                             StretchMode initialStretch = StretchMode::MTF,
+                             std::function<void(bool)> onFilterChanged = {},
+                             bool initialFilter = false)
         : onResetRequested(std::move(onReset)),
           onStretchChangedRequested(std::move(onStretchChanged)),
+          onFilterChangedRequested(std::move(onFilterChanged)),
           defaultStretch(initialStretch),
-          stretchMode(initialStretch) {
+          stretchMode(initialStretch),
+          qualityFilter(initialFilter) {
         setWindowTitle("LiveStack");
         resize(1280, 820);
         setAttribute(Qt::WA_OpaquePaintEvent);
@@ -197,6 +201,9 @@ protected:
             case Qt::Key_S:
                 if (!e->isAutoRepeat()) cycleStretchMode();
                 break;
+            case Qt::Key_X:
+                if (!e->isAutoRepeat()) toggleQualityFilter();
+                break;
             case Qt::Key_H:
                 showHud = !showHud;
                 update();
@@ -261,6 +268,12 @@ private:
         update();
     }
 
+    void toggleQualityFilter() {
+        qualityFilter = !qualityFilter;
+        if (onFilterChangedRequested) onFilterChangedRequested(qualityFilter);
+        update();
+    }
+
     void resetView() {
         userZoom = 1.0;
         panOffset = QPointF(0, 0);
@@ -305,12 +318,13 @@ private:
 
     void drawShortcutHint(QPainter &p) {
         QString badges = QString("  [%1]").arg(stretch_mode_name(stretchMode));
+        if (qualityFilter) badges += "  [Filter]";
         if (std::fabs(brightness) >= 1e-4 || std::fabs(contrast - 1.0) >= 1e-4) {
             badges += QString("  [C:%1% B:%2%]")
                           .arg((int)std::lround(contrast * 100))
                           .arg((int)std::lround(brightness * 100));
         }
-        QString line = "F Fit · R Reset stack · S Stretch · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + badges;
+        QString line = "F Fit · R Reset stack · S Stretch · X Filter · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + badges;
 
         QFont f("Monospace", 9);
         p.setFont(f);
@@ -376,8 +390,10 @@ private:
 
     std::function<void()> onResetRequested;
     std::function<void(StretchMode)> onStretchChangedRequested;
+    std::function<void(bool)> onFilterChangedRequested;
     StretchMode defaultStretch = StretchMode::MTF;
     StretchMode stretchMode = StretchMode::MTF;
+    bool qualityFilter = false;
     QImage rawMainImage;
     QPixmap mainPixmap;
     double brightness = 0.0;

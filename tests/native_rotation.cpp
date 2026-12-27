@@ -367,5 +367,31 @@ int main() {
     assert(bin4.mean.planes[0][100*256+50] == 2);
     assert(bin4.mean.planes[0][0] == 1 && bin4.weights[0] == 1);
 
-    std::cout << "Native Bayer, bin 1/2/4, focus, rotation, interpolation, coverage and reset tests passed\n";
+    // Quality filter: rejects FWHM spikes and star-count drops without incrementing
+    // slew misses, while still allowing slews to a new sparser field to reset.
+    {
+        LiveStack qstack;
+        Alignment qfit;
+        std::string reason;
+        auto q1 = image(1, 512);
+        auto q2 = image(9, 512);
+        assert(std::string(qstack.add(q1, ref, 30, true, 1, qfit, 2, true, 3.0, 100, &reason)) == "STACKED");
+        // Blurry frame (FWHM 5.0 > 1.35 * 3.0) -> REJECTED, stack untouched, misses still 0.
+        assert(std::string(qstack.add(q2, ref, 30, true, 1, qfit, 2, true, 5.0, 100, &reason)) == "REJECTED");
+        assert(qstack.count == 1 && qstack.misses == 0 && qstack.mean.planes[0][0] == 1);
+        assert(reason.find("FWHM") != std::string::npos);
+        // Cloudy frame (30 stars < 50% of 100) -> REJECTED, stack untouched.
+        reason.clear();
+        assert(std::string(qstack.add(q2, ref, 30, true, 1, qfit, 2, true, 3.1, 30, &reason)) == "REJECTED");
+        assert(qstack.count == 1 && qstack.misses == 0);
+        assert(reason.find("stars") != std::string::npos);
+        // With filter OFF, blurry frame is accepted as normal.
+        assert(std::string(qstack.add(q2, ref, 30, true, 1, qfit, 2, false, 5.0, 100, &reason)) == "STACKED");
+        assert(qstack.count == 2);
+        // Slewing to a sparser field still triggers RESET even with filter ON.
+        assert(std::string(qstack.add(q1, next_field, 10, true, 1, qfit, 2, true, 3.2, 20, &reason)) == "RESET");
+        assert(qstack.count == 1 && qstack.exposure == 10);
+    }
+
+    std::cout << "Native Bayer, bin 1/2/4, focus, rotation, interpolation, coverage, quality filter and reset tests passed\n";
 }

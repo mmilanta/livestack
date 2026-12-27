@@ -44,6 +44,7 @@ struct Config {
     fs::path flat;
     int bin = 1;
     bool shift_only = false;
+    bool quality_filter = false;
     int max_misses = 1;
     int max_frames = 0;
     int rolling = 0;
@@ -65,7 +66,7 @@ static fs::path expand_user(const std::string &raw) {
 static void print_help(std::ostream &out) {
     out <<
 R"(usage: livestack [-h] [--bin {1,2,4}] [--dark DARK] [--flat FLAT]
-                 [--shift-only] [--max-misses MAX_MISSES]
+                 [--shift-only] [--quality-filter] [--max-misses MAX_MISSES]
                  [--max-frames MAX_FRAMES] [--rolling ROLLING] [--existing]
                  [--stretch TARGET] [--clip SIGMAS]
                  [--stretch-mode {mtf,asinh,log,linear}] [--no-view]
@@ -86,6 +87,8 @@ Stacking:
   --dark DARK           Master dark FITS file for live calibration
   --flat FLAT           Master flat FITS file for live calibration
   --shift-only          Shift-only alignment (faster on EQ mount)
+  --quality-filter      Reject frames with degraded FWHM (>1.35x median) or
+                        <50% star count (toggle live with X in viewer)
 
 Reset & file handling:
   --max-misses N        After N consecutive misses, show the latest frame and
@@ -167,6 +170,8 @@ static bool parse_args(int argc, char **argv, Config &cfg) {
             cfg.flat = expand_user(val);
         } else if (arg == "--shift-only") {
             cfg.shift_only = true;
+        } else if (arg == "--quality-filter") {
+            cfg.quality_filter = true;
         } else if (name == "--max-misses") {
             if (!require_value(i, arg, val) || !parse_int(val, cfg.max_misses) || cfg.max_misses < 1) {
                 std::cerr << "livestack: error: --max-misses must be >= 1\n";
@@ -319,9 +324,11 @@ static std::string format_motion(double exposure, double dx, double dy,
 
 static void run_worker(const Config &cfg, Calibration &calibration,
                        LiveStackWindow *win, std::atomic<bool> &reset_requested,
-                       std::atomic<int> &desired_stretch) {
+                       std::atomic<int> &desired_stretch,
+                       std::atomic<bool> &desired_filter) {
     const fs::path live_preview = cfg.watch_dir / "live.ppm";
     StretchMode mode = static_cast<StretchMode>(desired_stretch.load());
+    bool filter_on = desired_filter.load();
 
     DirWatcher watcher(cfg.watch_dir, cfg.existing);
     if (!cfg.existing && watcher.skipped_initial() > 0) {
@@ -400,14 +407,23 @@ static void run_worker(const Config &cfg, Calibration &calibration,
         }
     };
 
+    auto handle_filter_change = [&]() {
+        bool target = desired_filter.load();
+        if (target == filter_on) return;
+        filter_on = target;
+        std::cout << "[" << now_hms() << "] Quality filter: "
+                  << (filter_on ? "ON" : "OFF") << std::endl;
+    };
+
     std::cout << "Ready. Take pictures into the folder ("
-              << (win ? "R reset stack, S stretch, 0 reset tone/stretch, " : "")
+              << (win ? "R reset stack, S stretch, X filter, 0 reset, " : "")
               << "Ctrl+C to quit)." << std::endl;
 
     while (g_running) {
         if (reset_requested.exchange(false))
             perform_manual_reset();
         handle_stretch_change();
+        handle_filter_change();
 
         InputEntry latest;
         int dropped_now = 0;
@@ -464,9 +480,12 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             continue;
         }
 
+        handle_filter_change();
         Alignment a;
+        std::string reject_reason;
         const std::string state = stack.add(image, focus.centroids, seconds,
-                                            !cfg.shift_only, cfg.max_misses, a, cfg.bin);
+                                            !cfg.shift_only, cfg.max_misses, a, cfg.bin,
+                                            filter_on, focus.fwhm, focus.stars, &reject_reason);
         if (reset_requested.exchange(false)) {
             perform_manual_reset();
             prune_rolling();
@@ -481,7 +500,7 @@ static void run_worker(const Config &cfg, Calibration &calibration,
 
         double stack_width = 0;
         QImage qimg;
-        if (state != "SKIPPED") {
+        if (state != "SKIPPED" && state != "REJECTED") {
             stack_width = (cfg.bin == 1 && stack.count == 1)
                 ? focus.fwhm
                 : stack_fwhm(stack.mean, cfg.bin, calibration.focus_green);
@@ -519,6 +538,11 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                 QMetaObject::invokeMethod(win, [win, queued]() {
                     win->setIdle("alignment failed", false, queued, true);
                 }, Qt::QueuedConnection);
+            } else if (state == "REJECTED") {
+                QString qmsg = QString::fromStdString("rejected (" + reject_reason + ") · " + sub);
+                QMetaObject::invokeMethod(win, [win, qmsg, slow, queued]() {
+                    win->setIdle(qmsg, slow, queued, false);
+                }, Qt::QueuedConnection);
             } else {
                 int cnt = stack.count;
                 int stars = focus.stars;
@@ -534,9 +558,15 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             }
         }
 
-        std::cout << "[" << now << "] " << latest.name << " -> " << state << ": "
-                  << stack.count << "f · " << focus_str << " · " << status
-                  << " | " << queued << " in queue" << std::endl;
+        if (state == "REJECTED") {
+            std::cout << "[" << now << "] " << latest.name << " -> REJECTED (" << reject_reason
+                      << "): kept " << stack.count << "f · " << sub
+                      << " | " << queued << " in queue" << std::endl;
+        } else {
+            std::cout << "[" << now << "] " << latest.name << " -> " << state << ": "
+                      << stack.count << "f · " << focus_str << " · " << status
+                      << " | " << queued << " in queue" << std::endl;
+        }
         prune_rolling();
     }
 }
@@ -572,9 +602,10 @@ int main(int argc, char **argv) {
         Calibration calibration(cfg.dark, cfg.flat);
         std::atomic<bool> reset_requested{false};
         std::atomic<int> desired_stretch{int(cfg.stretch_mode)};
+        std::atomic<bool> desired_filter{cfg.quality_filter};
 
         if (cfg.no_view) {
-            run_worker(cfg, calibration, nullptr, reset_requested, desired_stretch);
+            run_worker(cfg, calibration, nullptr, reset_requested, desired_stretch, desired_filter);
             std::cout << "\nStopping..." << std::endl;
             return 0;
         }
@@ -586,7 +617,9 @@ int main(int argc, char **argv) {
 
         LiveStackWindow win([&]() { reset_requested = true; },
                             [&](StretchMode m) { desired_stretch = int(m); },
-                            cfg.stretch_mode);
+                            cfg.stretch_mode,
+                            [&](bool on) { desired_filter = on; },
+                            cfg.quality_filter);
         win.setWaiting(QString("Watching %1 — waiting for images...")
                            .arg(QString::fromStdString(cfg.watch_dir.string())));
         win.show();
@@ -600,7 +633,7 @@ int main(int argc, char **argv) {
         sig_timer.start(100);
 
         std::thread worker([&]() {
-            run_worker(cfg, calibration, &win, reset_requested, desired_stretch);
+            run_worker(cfg, calibration, &win, reset_requested, desired_stretch, desired_filter);
         });
 
         int rc = app.exec();

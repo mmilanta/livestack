@@ -2,12 +2,66 @@
 
 #include "alignment.hpp"
 #include "astro_render.hpp"
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+struct QualityHistory {
+    std::vector<double> fwhms;
+    std::vector<int> star_counts;
+
+    void clear() {
+        fwhms.clear();
+        star_counts.clear();
+    }
+
+    void record(double fwhm, int stars) {
+        if (fwhm > 0) fwhms.push_back(fwhm);
+        if (stars > 0) star_counts.push_back(stars);
+    }
+
+    double median_fwhm() const {
+        if (fwhms.empty()) return 0;
+        auto v = fwhms;
+        auto mid = v.begin() + v.size() / 2;
+        std::nth_element(v.begin(), mid, v.end());
+        return *mid;
+    }
+
+    int median_stars() const {
+        if (star_counts.empty()) return 0;
+        auto v = star_counts;
+        auto mid = v.begin() + v.size() / 2;
+        std::nth_element(v.begin(), mid, v.end());
+        return *mid;
+    }
+
+    bool should_reject(double fwhm, int stars, std::string &reason) const {
+        const double mf = median_fwhm();
+        if (mf > 0 && fwhm > mf * 1.35) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "FWHM %.2f > %.2f", fwhm, mf * 1.35);
+            reason = buf;
+            return true;
+        }
+        const int ms = median_stars();
+        if (ms >= 10 && stars < ms / 2) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%d stars < %d", stars, ms / 2);
+            reason = buf;
+            return true;
+        }
+        return false;
+    }
+};
 
 struct LiveStack {
     ImageData mean;
     std::vector<uint16_t> weights;
     Stars reference;
+    QualityHistory quality;
     int count = 0, misses = 0;
     double exposure = 0;
 
@@ -97,7 +151,9 @@ struct LiveStack {
 
     // Stars and the returned alignment always use the 2x2 detection grid.
     const char *add(const ImageData &img, const Stars &stars, double seconds,
-                    bool rotate, int max_misses, Alignment &a, int bin = 1) {
+                    bool rotate, int max_misses, Alignment &a, int bin = 1,
+                    bool quality_filter = false, double frame_fwhm = 0,
+                    int frame_stars = 0, std::string *reject_reason = nullptr) {
         a = {};
         if (count && img.w == mean.w && img.h == mean.h)
             a = register_stars(reference, stars, img.w*bin/2, img.h*bin/2, rotate);
@@ -107,10 +163,19 @@ struct LiveStack {
             reference = stars;
             mean = img;
             weights.assign(size_t(img.w)*img.h, 1);
+            quality.clear();
+            quality.record(frame_fwhm, frame_stars);
             count = 1;
             misses = 0;
             exposure = seconds;
             return reset ? "RESET" : "STACKED";
+        }
+        if (quality_filter) {
+            std::string reason;
+            if (quality.should_reject(frame_fwhm, frame_stars, reason)) {
+                if (reject_reason) *reject_reason = std::move(reason);
+                return "REJECTED";
+            }
         }
         Alignment sampling = a;
         if (bin != 2) {
@@ -120,6 +185,7 @@ struct LiveStack {
             sampling.t = (a.t + a.rotate(delta) - delta) * (1.0 / alpha);
         }
         integrate(img, sampling);
+        quality.record(frame_fwhm, frame_stars);
         ++count;
         misses = 0;
         exposure += seconds;
