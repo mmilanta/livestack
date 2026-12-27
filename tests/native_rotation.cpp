@@ -1,6 +1,7 @@
 #include "native_stack.hpp"
 #include "bayer.hpp"
 #include "focus.hpp"
+#include "nef_decode.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -113,10 +114,103 @@ static void check_stretch_stride() {
     }
 }
 
+static void check_nikon_lossless() {
+    auto test_bps = [](int bps, const uint8_t *tree, const NikonLosslessTables &tbl) {
+        // Build encoder table from the same Nikon Huffman tree.
+        uint32_t codes[16]{};
+        uint8_t lens[16]{};
+        uint32_t code = 0;
+        int sym_idx = 0;
+        for (int len = 1; len <= 16; ++len) {
+            for (int i = 0; i < tree[len - 1]; ++i) {
+                uint8_t sym = tree[16 + sym_idx++];
+                codes[sym] = code++;
+                lens[sym] = uint8_t(len);
+            }
+            code <<= 1;
+        }
+
+        const int W = 16, H = 8;
+        const uint16_t max_val = uint16_t((1u << bps) - 1u);
+        std::vector<uint16_t> expected(W * H);
+        // Mix small noise, zero diffs, and full-range jumps to exercise both fast12 and slow paths.
+        std::mt19937 rng(bps);
+        std::uniform_int_distribution<int> small(-20, 20);
+        for (int r = 0; r < H; ++r) {
+            for (int c = 0; c < W; ++c) {
+                if ((r + c) % 11 == 0) expected[r * W + c] = max_val;
+                else if ((r + c) % 13 == 0) expected[r * W + c] = 0;
+                else expected[r * W + c] = uint16_t(std::clamp(600 + small(rng), 0, int(max_val)));
+            }
+        }
+
+        uint16_t init_vpred[2][2] = {{512, 512}, {512, 512}};
+        int32_t vpred[2][2] = {{512, 512}, {512, 512}};
+        std::vector<uint8_t> stream;
+        uint64_t acc = 0;
+        int acc_bits = 0;
+        auto push_bits = [&](uint32_t val, int nbits) {
+            if (nbits == 0) return;
+            acc = (acc << nbits) | (val & ((1u << nbits) - 1u));
+            acc_bits += nbits;
+            while (acc_bits >= 8) {
+                acc_bits -= 8;
+                stream.push_back(uint8_t((acc >> acc_bits) & 0xFFu));
+            }
+        };
+        auto encode_diff = [&](int32_t diff) {
+            int nbits = 0;
+            int32_t mag = std::abs(diff);
+            while (mag > 0) { ++nbits; mag >>= 1; }
+            push_bits(codes[nbits], lens[nbits]);
+            if (nbits > 0) {
+                uint32_t enc = diff > 0 ? uint32_t(diff) : uint32_t(diff + ((1 << nbits) - 1));
+                push_bits(enc, nbits);
+            }
+        };
+
+        for (int r = 0; r < H; ++r) {
+            int32_t h0 = expected[r * W + 0];
+            int32_t h1 = expected[r * W + 1];
+            encode_diff(h0 - vpred[r & 1][0]); vpred[r & 1][0] = h0;
+            encode_diff(h1 - vpred[r & 1][1]); vpred[r & 1][1] = h1;
+            for (int c = 2; c < W; c += 2) {
+                int32_t n0 = expected[r * W + c];
+                int32_t n1 = expected[r * W + c + 1];
+                encode_diff(n0 - h0); h0 = n0;
+                encode_diff(n1 - h1); h1 = n1;
+            }
+        }
+        if (acc_bits > 0)
+            stream.push_back(uint8_t((acc << (8 - acc_bits)) & 0xFFu));
+
+        std::vector<uint16_t> decoded(W * H, 0);
+        assert(decode_nikon_lossless_stream(tbl, stream.data(), stream.size(),
+                                            init_vpred, W, H, bps, decoded.data()));
+        assert(decoded == expected);
+
+        // Truncated stream must be rejected cleanly so caller falls back to LibRaw.
+        assert(!decode_nikon_lossless_stream(tbl, stream.data(), stream.size() / 4,
+                                             init_vpred, W, H, bps, decoded.data()));
+    };
+
+    static constexpr uint8_t kTree12[29] = {
+        0,1,4,2,3,1,2,0,0,0,0,0,0,0,0,0,
+        5,4,6,3,7,2,8,1,9,0,10,11,12
+    };
+    static constexpr uint8_t kTree14[31] = {
+        0,1,4,2,2,3,1,2,0,0,0,0,0,0,0,0,
+        7,6,8,5,9,4,10,3,11,12,2,0,1,13,14
+    };
+    test_bps(12, kTree12, nikon_lossless_tables_12());
+    test_bps(14, kTree14, nikon_lossless_tables_14());
+}
+
 int main() {
     check_bayer();
     check_stack_focus();
     check_stretch_stride();
+    check_nikon_lossless();
     auto ref = field(1);
     cv::Point2d center(255.5, 255.5);
     for (double degrees : {0., .005, -1.5, 6., 90., -152.}) {

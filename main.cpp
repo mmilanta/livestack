@@ -1,13 +1,13 @@
 #include "bayer.hpp"
 #include "focus.hpp"
 #include "native_stack.hpp"
+#include "nef_decode.hpp"
 #include "viewer.hpp"
 
 #include <QApplication>
 #include <QMetaObject>
 #include <QTimer>
 
-#include <libraw/libraw.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -215,6 +215,7 @@ static bool parse_args(int argc, char **argv, Config &cfg) {
 struct Calibration {
     ImageData dark, flat;
     std::vector<float> focus_green;
+    std::vector<uint16_t> raw_buf;
 
     Calibration(const fs::path &dark_path, const fs::path &flat_path) {
         auto load = [](const fs::path &path, ImageData &img) {
@@ -235,13 +236,21 @@ struct Calibration {
     }
 
     FocusStats decode(const fs::path &path, ImageData &img, double &seconds, int bin) {
-        LibRaw raw;
+        NefRaw raw;
         int rc = raw.open_file(path.c_str());
-        if (!rc) rc = raw.unpack();
         if (rc) throw std::runtime_error(libraw_strerror(rc));
         const auto &sz = raw.imgdata.sizes;
         const auto &color = raw.imgdata.color;
-        const auto *pixels = raw.imgdata.rawdata.raw_image;
+        const uint16_t *pixels = nullptr;
+        int pitch = 0;
+        if (try_fast_nikon_unpack(raw, path.string(), raw_buf, pitch)) {
+            pixels = raw_buf.data();
+        } else {
+            rc = raw.unpack();
+            if (rc) throw std::runtime_error(libraw_strerror(rc));
+            pixels = raw.imgdata.rawdata.raw_image;
+            pitch = sz.raw_pitch ? int(sz.raw_pitch / sizeof(*pixels)) : sz.raw_width;
+        }
         const int W = sz.width & ~1, H = sz.height & ~1;
         if (!pixels || W < 32 || H < 32 || raw.COLOR(0,0) != 0 || raw.COLOR(1,1) != 2 ||
             !(raw.COLOR(0,1)&1) || !(raw.COLOR(1,0)&1))
@@ -249,8 +258,7 @@ struct Calibration {
         for (const auto *master : {&dark, &flat})
             if (master->w && (master->w != W || master->h != H))
                 throw std::runtime_error("Master dimensions differ from NEF");
-        int pitch = sz.raw_pitch ? int(sz.raw_pitch / sizeof(*pixels)) : sz.raw_width;
-        pixels += sz.top_margin * pitch + sz.left_margin;
+        pixels += size_t(sz.top_margin) * pitch + sz.left_margin;
         seconds = raw.imgdata.other.shutter;
         const float black = color.black;
         const float limit = color.linear_max[1] > 0 ? color.linear_max[1] : color.maximum;
