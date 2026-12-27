@@ -37,7 +37,6 @@ class NativeStack:
             str(preview),
             str(args.dark.expanduser().resolve()) if args.dark else "-",
             str(args.flat.expanduser().resolve()) if args.flat else "-",
-            str(args.width),
             str(args.stretch),
             str(args.clip),
             str(int(args.linked)),
@@ -287,14 +286,11 @@ def main():
     g_view.add_argument("--stretch", type=float, default=0.20, help="AutoStretch target background (0.05-0.50)")
     g_view.add_argument("--clip", type=float, default=-2.8, help="Shadow clip in sigmas (e.g. -2.8)")
     g_view.add_argument("--linked", action="store_true", help="Linked RGB stretch (preserve natural color balance)")
-    g_view.add_argument("--width", type=int, default=2560, help="Preview width limit in pixels (0=full stack resolution)")
     g_view.add_argument("--no-view", action="store_true", help="Headless mode; do not open UI window, write live.ppm on disk")
     args = ap.parse_args()
 
     if args.max_misses < 1:
         ap.error("--max-misses must be at least 1")
-    if args.width < 0:
-        ap.error("--width must be >= 0")
 
     watch_dir = Path(args.dir).expanduser().resolve()
     watch_dir.mkdir(parents=True, exist_ok=True)

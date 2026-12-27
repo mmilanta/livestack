@@ -64,17 +64,16 @@ struct Calibration {
 };
 
 int main(int argc, char **argv) {
-    if (argc != 11) {
+    if (argc != 10) {
         std::cerr << "Use ./livestack to start the native worker\n";
         return 2;
     }
     try {
         Calibration calibration(argv[2], argv[3]);
-        int width = std::stoi(argv[4]);
-        float stretch = std::stof(argv[5]), clip = std::stof(argv[6]);
-        bool linked = std::stoi(argv[7]), rotate = std::stoi(argv[8]);
-        int max_misses = std::stoi(argv[9]);
-        int bin = std::stoi(argv[10]);
+        float stretch = std::stof(argv[4]), clip = std::stof(argv[5]);
+        bool linked = std::stoi(argv[6]), rotate = std::stoi(argv[7]);
+        int max_misses = std::stoi(argv[8]);
+        int bin = std::stoi(argv[9]);
         if (bin != 1 && bin != 2 && bin != 4)
             throw std::invalid_argument("Unsupported bin factor (expected 1, 2, or 4)");
         LiveStack stack;
@@ -103,7 +102,7 @@ int main(int argc, char **argv) {
             if (status != "SKIPPED") {
                 stack_width = bin == 1 && stack.count == 1 ? focus.fwhm
                     : stack_fwhm(stack.mean, bin, calibration.focus_green);
-                if (!render_stretched_ppm(stack.mean, argv[1], width, stretch, clip, linked))
+                if (!render_stretched_ppm(stack.mean, argv[1], stretch, clip, linked))
                     throw std::runtime_error("Could not write live preview");
             }
             cv::Point2d center((image.w*bin/2 - 1)*.5, (image.h*bin/2 - 1)*.5);

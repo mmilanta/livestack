@@ -136,36 +136,11 @@ static bool write_ppm(const std::string &path, const std::vector<unsigned char> 
 }
 
 bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
-                          int max_w, float target_bg, float shadow_clip, bool linked) {
-    int out_w = img.w;
-    int out_h = img.h;
-    int bin = 1;
-    if (max_w > 0 && img.w > max_w) {
-        bin = std::max(1, (img.w + max_w - 1) / max_w);
-        out_w = img.w / bin;
-        out_h = img.h / bin;
-    }
-
-    size_t out_n = (size_t)out_w * out_h;
-    std::vector<float> reduced[3];
-    const auto *ds = bin == 1 ? img.planes : reduced;
-    if (bin != 1) {
-        for (int ch = 0; ch < img.c; ++ch) {
-            reduced[ch].resize(out_n);
-            const float inv_area = 1.0f / (float)(bin * bin);
-            #pragma omp parallel for schedule(static)
-            for (int y = 0; y < out_h; ++y) {
-                for (int x = 0; x < out_w; ++x) {
-                    float sum = 0.0f;
-                    for (int dy = 0; dy < bin; ++dy) {
-                        const float *row = img.planes[ch].data() + (size_t)(y * bin + dy) * img.w + x * bin;
-                        for (int dx = 0; dx < bin; ++dx) sum += row[dx];
-                    }
-                    reduced[ch][(size_t)y * out_w + x] = sum * inv_area;
-                }
-            }
-        }
-    }
+                          float target_bg, float shadow_clip, bool linked) {
+    const int out_w = img.w;
+    const int out_h = img.h;
+    const size_t out_n = (size_t)out_w * out_h;
+    const auto *ds = img.planes;
 
     float shadows[3] = {0, 0, 0};
     float midtones[3] = {0.5f, 0.5f, 0.5f};

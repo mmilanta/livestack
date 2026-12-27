@@ -65,10 +65,10 @@ Full sensor resolution (default, `--bin 1`):
 ./livestack ~/Documents/astro/stream
 ```
 
-With matching calibration masters and full-resolution preview:
+With matching calibration masters:
 
 ```bash
-./livestack --width 0 ~/Documents/astro/stream \
+./livestack ~/Documents/astro/stream \
   --dark ~/Documents/astro/session1/masters/master_dark.fit \
   --flat ~/Documents/astro/session1/masters/master_flat.fit
 ```
@@ -98,13 +98,13 @@ The C++ worker reads each new RGGB NEF directly with LibRaw and applies optional
 - **`--bin 2`:** groups each 2×2 Bayer block into one RGB pixel (4× fewer pixels).
 - **`--bin 4`:** averages 2×2 Bayer blocks (4×4 sensor pixels) into one RGB pixel (16× fewer pixels).
 
-`--bin` controls the stack resolution; `--width` only limits the preview sent to the viewer. On the Nikon D810 the dimensions are:
+The viewer always displays the full stack resolution. On the Nikon D810 the dimensions are:
 
-| Mode | Stack and viewer with `--width 0` | Viewer with default `--width 2560` |
-| --- | --- | --- |
-| default (`--bin 1`) | 7380 × 4928 | 2460 × 1642 |
-| `--bin 2` | 3690 × 2464 | 1845 × 1232 |
-| `--bin 4` | 1845 × 1232 | 1845 × 1232 |
+| Mode | Stack & viewer resolution |
+| --- | --- |
+| default (`--bin 1`) | 7380 × 4928 |
+| `--bin 2` | 3690 × 2464 |
+| `--bin 4` | 1845 × 1232 |
 
 All modes locate stars on the same 2×2 green grid and align each frame to the first with translation and rotation. The viewer reports rotation, center shift, matched stars, residual RMS, and estimated FWHM (all in original sensor pixels). Use `--shift-only` to disable rotation or `--existing` to include NEFs already in the folder.
 
@@ -139,7 +139,7 @@ gphoto2 \
 
 - **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount)
 - **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
-- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full stack resolution), `--no-view`
+- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--no-view`
 
 ---
 
