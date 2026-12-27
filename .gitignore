@@ -1,8 +1,5 @@
-livestack-view
-native-stack
+livestack
 native-rotation-test
-__pycache__/
-*.pyc
 *.fit
 *.fits
 *.nef
