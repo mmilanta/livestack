@@ -55,6 +55,41 @@ gphoto2 --stdout --capture-movie | mpv \
 
 ## 2. Live-Stacking Stream Mode (Auto-Resetting Night Vision)
 
+### Native C++ preview for Nikon NEF
+
+For a fast, in-memory preview, install OpenCV (4 or 5, including development headers and pkg-config metadata) alongside the build dependencies. The first run builds the C++ worker automatically. Start the watcher before starting camera downloads in Terminal 2.
+
+```bash
+./livestack --cpp --width 0 ~/Documents/astro/stream
+```
+
+For full sensor resolution and 30 s exposures with matching calibration masters, use
+
+```bash
+./livestack --cpp --full-res --width 0 ~/Documents/astro/stream \
+  --dark ~/Documents/astro/session1/masters/master_dark.fit \
+  --flat ~/Documents/astro/session1/masters/master_flat.fit
+```
+
+The worker reads each new RGGB NEF directly with LibRaw and applies the optional masters to the sensor samples. The default groups each 2×2 Bayer block into one RGB pixel. With `--full-res`, bilinear demosaicing keeps each measured sample at its original location and interpolates the two missing colors. This uses more memory and processing time.
+
+`--full-res` controls the stack. `--width` only limits the preview sent to the viewer. On the D810 the dimensions are
+
+| Mode | Stack and viewer with `--width 0` | Viewer with default width limit |
+| --- | --- | --- |
+| `--cpp` | 3690 × 2464 | 1845 × 1232 |
+| `--cpp --full-res` | 7380 × 4928 | 2460 × 1642 |
+
+Both modes locate stars on the same 2×2 green grid and align each frame to the first with translation and rotation. The viewer reports rotation, center shift, matched stars, residual RMS and estimated FWHM. Pixel measurements use the original sensor scale. Use `--shift-only` to disable rotation or `--existing` to include NEFs already in the folder.
+
+In `FWHM 3.22-frame 3.33-stack`, the first number is the median star width in the latest exposure. The second is measured on the accumulated green channel before display stretching and resizing. The star count refers to the latest exposure. A dash means no reliable measurement was available. With 2×2 binning, the stack width can differ from the frame width even on the first exposure.
+
+By default (`--max-misses 1`), a failed match immediately displays the latest frame and makes it frame 1 of a new stack. The next frame is aligned to that new reference. Higher values hold the previous stack on screen and skip unmatched frames until the specified number of consecutive misses is reached.
+
+The stack stays in memory and is discarded on reset or exit. `--no-view` writes only the current `live.ppm`. Use the default Siril mode for saved FITS stacks.
+
+Run `make test-native` to test both resolutions, Bayer interpolation, rotation, translation, missing stars, edge coverage and resets.
+
 ### Terminal 1 — Start the folder watcher (`livestack-view` opens immediately)
 
 ```bash
@@ -62,7 +97,7 @@ gphoto2 --stdout --capture-movie | mpv \
 ```
 
 **Viewer shortcuts (also shown in the bottom-left corner):**
-- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit
+- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit · `R` reset stack
 - `1` / `2` contrast · `3` / `4` brightness · `0` reset tone
 - `H` toggle HUD · `Q` / `Esc` quit
 
@@ -97,7 +132,7 @@ gphoto2 \
 
 ### `livestack` CLI Options (`./livestack --help`)
 
-- **Siril stacking:** `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount), `--32bits`
+- **Stacking** includes `--cpp`, `--full-res`, `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount) and `--32bits` (Siril only).
 - **Star detection:** `--sigma 3.5`, `--radius 5`, `--roundness 0.4`, `--relax`
 - **Reset & buffer:** `--max-misses 1`, `--max-frames 0`, `--save-min 3`, `--rolling 0`, `--existing`
 - **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full res), `--no-osd`, `--no-view`

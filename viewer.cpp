@@ -117,8 +117,10 @@ protected:
                 close();
                 break;
             case Qt::Key_F:
-            case Qt::Key_R:
                 resetView();
+                break;
+            case Qt::Key_R:
+                if (!e->isAutoRepeat()) requestStackReset();
                 break;
             case Qt::Key_H:
                 showHud = !showHud;
@@ -166,6 +168,16 @@ private:
         return std::min((double)width() / mainPixmap.width(), (double)height() / mainPixmap.height());
     }
 
+    void requestStackReset() {
+        const char msg[] = "{\"cmd\":\"reset\"}\n";
+        ssize_t unused = ::write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+        (void)unused;
+        statusLine = "resetting…";
+        wasMiss = false;
+        isSlow = false;
+        update();
+    }
+
     void resetView() {
         userZoom = 1.0;
         panOffset = QPointF(0, 0);
@@ -209,7 +221,7 @@ private:
                        .arg((int)std::lround(contrast * 100))
                        .arg((int)std::lround(brightness * 100));
         }
-        QString line = "F Fit · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + tone;
+        QString line = "F Fit · R Reset stack · 1/2 Contrast · 3/4 Bright · 0 Tone · H HUD · Q Quit" + tone;
 
         QFont f("Monospace", 9);
         p.setFont(f);
@@ -231,21 +243,15 @@ private:
             if (stackCount >= 1) headCol = QColor(100, 225, 130);
         }
 
-        QString statsPart;
-        if (stars > 0) {
-            statsPart = QString(" · %1 stars · FWHM %2").arg(stars).arg(fwhm, 0, 'f', 1);
-        }
-
-        QString ratePart;
-        if (!statusLine.isEmpty()) {
-            ratePart = " · " + statusLine;
-        }
+        QString statsPart = focusText;
+        if (statsPart.isEmpty() && stars > 0)
+            statsPart = QString("%1 stars · FWHM %2").arg(stars).arg(fwhm, 0, 'f', 1);
 
         QString queuePart;
         if (isBusy && !incomingName.isEmpty()) {
-            queuePart = QString(" · stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
+            queuePart = QString("stacking %1 · %2 in queue").arg(incomingName).arg(queuedCount);
         } else if (queuedCount > 0) {
-            queuePart = QString(" · %1 in queue").arg(queuedCount);
+            queuePart = QString("%1 in queue").arg(queuedCount);
         }
 
         QFont fHud("Monospace", 9, QFont::DemiBold);
@@ -261,17 +267,22 @@ private:
 
         p.setFont(fSub);
         QColor muted(220, 220, 226, 210);
-        if (!statsPart.isEmpty()) {
-            drawShadowText(p, x, ty, statsPart, muted);
-            x += fmS.horizontalAdvance(statsPart);
-        }
-        if (!ratePart.isEmpty()) {
-            drawShadowText(p, x, ty, ratePart, isSlow ? QColor(255, 110, 100) : muted);
-            x += fmS.horizontalAdvance(ratePart);
-        }
-        if (!queuePart.isEmpty()) {
-            drawShadowText(p, x, ty, queuePart, muted);
-        }
+        // Keep related values together when the HUD spans multiple lines.
+        auto drawFields = [&](const QString &text, const QColor &color) {
+            for (const auto &field : text.split(" · ", Qt::SkipEmptyParts)) {
+                QString part = " · " + field;
+                if (x + fmS.horizontalAdvance(part) > width() - 14) {
+                    x = 14;
+                    ty += fmS.lineSpacing();
+                    part = field;
+                }
+                drawShadowText(p, x, ty, part, color);
+                x += fmS.horizontalAdvance(part);
+            }
+        };
+        drawFields(statsPart, muted);
+        drawFields(statusLine, isSlow ? QColor(255, 110, 100) : muted);
+        drawFields(queuePart, muted);
     }
 
     void readStdin() {
@@ -320,6 +331,7 @@ private:
             queuedCount = o.value("queued").toInt(0);
             stars = o.value("stars").toInt();
             fwhm = o.value("fwhm").toDouble();
+            focusText = o.value("focus").toString();
             statusLine = o.value("status").toString();
             isSlow = o.value("slow").toBool();
             wasMiss = o.value("reset").toBool() || o.value("missed").toBool();
@@ -345,6 +357,22 @@ private:
             if (o.contains("status")) statusLine = o.value("status").toString();
             if (o.contains("slow")) isSlow = o.value("slow").toBool();
             update();
+        } else if (type == "reset") {
+            rawMainImage = QImage();
+            mainPixmap = QPixmap();
+            stackCount = 0;
+            queuedCount = o.value("queued").toInt(0);
+            stars = 0;
+            fwhm = 0.0;
+            focusText.clear();
+            isSlow = false;
+            wasMiss = false;
+            isBusy = false;
+            incomingName.clear();
+            statusLine.clear();
+            waitingText = o.value("text").toString("Stack reset — waiting for next image…");
+            setWindowTitle("LiveStack — Waiting");
+            resetView();
         } else if (type == "quit") {
             close();
         }
@@ -361,6 +389,7 @@ private:
     int queuedCount = 0;
     int stars = 0;
     double fwhm = 0.0;
+    QString focusText;
     bool isSlow = false;
     bool wasMiss = false;
     bool isBusy = false;

@@ -1,5 +1,7 @@
 astro_render
 livestack-view
+native-stack
+native-rotation-test
 __pycache__/
 *.pyc
 *.fit

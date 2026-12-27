@@ -1,3 +1,4 @@
+#include "astro_render.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,7 +30,7 @@ static inline float mtf(float x, float m) {
     return ((m - 1.0f) * x) / (((2.0f * m - 1.0f) * x) - m);
 }
 
-static void compute_stats(const float *plane, size_t n, float &med_out, float &mad_out) {
+void compute_stats(const float *plane, size_t n, float &med_out, float &mad_out) {
     const size_t max_samples = 65536;
     size_t step = std::max<size_t>(1, n / max_samples);
     std::vector<float> samp;
@@ -64,14 +65,7 @@ static void compute_stats(const float *plane, size_t n, float &med_out, float &m
     mad_out = mad;
 }
 
-struct ImageData {
-    int w = 0;
-    int h = 0;
-    int c = 0; // 1 or 3
-    std::vector<float> planes[3]; // Top-down planar float in [0, 1]
-};
-
-static bool load_fits(const std::string &path, ImageData &img) {
+bool load_fits(const std::string &path, ImageData &img) {
     fitsfile *fptr = nullptr;
     int status = 0;
     if (fits_open_file(&fptr, path.c_str(), READONLY, &status)) {
@@ -143,6 +137,7 @@ static bool load_fits(const std::string &path, ImageData &img) {
     return true;
 }
 
+#ifndef ASTRO_RENDER_LIBRARY
 static bool load_raw(const std::string &path, ImageData &img, bool full_res) {
     LibRaw raw;
     raw.imgdata.params.half_size = full_res ? 0 : 1;
@@ -181,6 +176,7 @@ static bool load_raw(const std::string &path, ImageData &img, bool full_res) {
     LibRaw::dcraw_clear_mem(p);
     return true;
 }
+#endif
 
 static bool write_ppm(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h) {
     std::string tmp = path + ".tmp";
@@ -230,7 +226,7 @@ static bool write_jpeg(const std::string &path, const std::vector<unsigned char>
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
-static bool render_stretched_jpg(const ImageData &img, const std::string &outpath,
+bool render_stretched_jpg(const ImageData &img, const std::string &outpath,
                                  int max_w, float target_bg, float shadow_clip, bool linked) {
     int out_w = img.w;
     int out_h = img.h;
@@ -242,12 +238,11 @@ static bool render_stretched_jpg(const ImageData &img, const std::string &outpat
     }
 
     size_t out_n = (size_t)out_w * out_h;
-    std::vector<float> ds[3];
-    for (int ch = 0; ch < img.c; ++ch) {
-        if (bin == 1) {
-            ds[ch] = img.planes[ch];
-        } else {
-            ds[ch].resize(out_n);
+    std::vector<float> reduced[3];
+    const auto *ds = bin == 1 ? img.planes : reduced;
+    if (bin != 1) {
+        for (int ch = 0; ch < img.c; ++ch) {
+            reduced[ch].resize(out_n);
             const float inv_area = 1.0f / (float)(bin * bin);
             #pragma omp parallel for schedule(static)
             for (int y = 0; y < out_h; ++y) {
@@ -257,7 +252,7 @@ static bool render_stretched_jpg(const ImageData &img, const std::string &outpat
                         const float *row = img.planes[ch].data() + (size_t)(y * bin + dy) * img.w + x * bin;
                         for (int dx = 0; dx < bin; ++dx) sum += row[dx];
                     }
-                    ds[ch][(size_t)y * out_w + x] = sum * inv_area;
+                    reduced[ch][(size_t)y * out_w + x] = sum * inv_area;
                 }
             }
         }
@@ -315,6 +310,7 @@ static bool render_stretched_jpg(const ImageData &img, const std::string &outpat
     return write_jpeg(outpath, rgb, out_w, out_h, 95);
 }
 
+#ifndef ASTRO_RENDER_LIBRARY
 static bool write_cfa_fits_and_preview(
     const std::string &raw_path,
     const std::string &fits_out,
@@ -366,7 +362,7 @@ static bool write_cfa_fits_and_preview(
             fits_close_file(fptr, &status);
             return false;
         }
-        char roworder[] = "TOP-DOWN";
+        char roworder[] = "BOTTOM-UP";
         fits_update_key(fptr, TSTRING, "BAYERPAT", bayer, "Bayer color pattern", &status);
         fits_update_key(fptr, TSTRING, "ROWORDER", roworder, "Row order", &status);
 
@@ -374,7 +370,7 @@ static bool write_cfa_fits_and_preview(
         std::vector<uint16_t> buf(npix);
         #pragma omp parallel for schedule(static)
         for (int y = 0; y < h; ++y) {
-            const uint16_t *src = raw_img + (size_t)(top + y) * stride + left;
+            const uint16_t *src = raw_img + (size_t)(top + (h - 1 - y)) * stride + left;
             uint16_t *dst = buf.data() + (size_t)y * w;
             std::memcpy(dst, src, (size_t)w * sizeof(uint16_t));
         }
@@ -504,3 +500,4 @@ int main(int argc, char **argv) {
     }
     return 0;
 }
+#endif
