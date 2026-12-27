@@ -37,11 +37,10 @@ struct LiveStack {
 
     // Stars and the returned alignment always use the 2x2 detection grid.
     const char *add(const ImageData &img, const Stars &stars, double seconds,
-                    bool rotate, int max_misses, Alignment &a, bool full_res = false) {
+                    bool rotate, int max_misses, Alignment &a, int bin = 1) {
         a = {};
-        int scale = full_res ? 2 : 1;
         if (count && img.w == mean.w && img.h == mean.h)
-            a = register_stars(reference, stars, img.w/scale, img.h/scale, rotate);
+            a = register_stars(reference, stars, img.w*bin/2, img.h*bin/2, rotate);
         if (!a.matches) {
             if (count && ++misses < max_misses) return "SKIPPED";
             bool reset = count > 0;
@@ -54,10 +53,11 @@ struct LiveStack {
             return reset ? "RESET" : "STACKED";
         }
         Alignment sampling = a;
-        if (full_res) {
-            // A detection at p is centred on sensor coordinate 2*p + (0.5,0.5).
-            cv::Point2d offset(.5,.5);
-            sampling.t = 2*a.t + offset - a.rotate(offset);
+        if (bin != 2) {
+            // Output pixel b is centered at detection coordinate (bin/2)*b + (bin-2)/4.
+            const double alpha = bin * .5;
+            const cv::Point2d delta((bin - 2) * .25, (bin - 2) * .25);
+            sampling.t = (a.t + a.rotate(delta) - delta) * (1.0 / alpha);
         }
         integrate(img, sampling);
         ++count;

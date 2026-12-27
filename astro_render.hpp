@@ -13,5 +13,5 @@ struct ImageData {
 
 void compute_stats(const float *plane, size_t n, float &median, float &mad);
 bool load_fits(const std::string &path, ImageData &img);
-bool render_stretched_jpg(const ImageData &img, const std::string &outpath,
+bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
                           int max_w, float target_bg, float shadow_clip, bool linked);

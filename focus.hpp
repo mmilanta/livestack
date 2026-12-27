@@ -15,7 +15,7 @@ struct FocusStats {
 enum class FocusGrid { Frame, FullStack, BinnedStack };
 
 template<FocusGrid Grid = FocusGrid::Frame, class Pixel>
-static FocusStats measure_focus(const float *green, int w, int h, Pixel sample) {
+static FocusStats measure_focus(const float *green, int w, int h, Pixel sample, int step = 2) {
     constexpr bool binned = Grid == FocusGrid::BinnedStack;
     float sky, noise;
     compute_stats(green, size_t(w) * h, sky, noise);
@@ -73,9 +73,9 @@ static FocusStats measure_focus(const float *green, int w, int h, Pixel sample) 
                     double v = (binned ? sample(x+i, y+j, clipped)
                                        : sample(2*x+i, 2*y+j, clipped)) - bg;
                     if (v < .08 * height) continue;
-                    // Express both fits in sensor pixels.
-                    const double a = binned ? 2*i : i - .5;
-                    const double b = binned ? 2*j : j - .5;
+                    // Express all fits in sensor pixels.
+                    const double a = binned ? step*i : i - .5;
+                    const double b = binned ? step*j : j - .5;
                     const cv::Vec<double,6> f(1, a, b, -.5*a*a, -a*b, -.5*b*b);
                     const double weight = v/height;
                     normal += (f * f.t()) * weight;
@@ -111,11 +111,11 @@ static FocusStats measure_focus(const float *green, int w, int h, Pixel sample) 
 
 // Measure the linear, registered mean before stretching or preview resizing.
 // The frame's detection buffer is reusable once registration has finished.
-inline double stack_fwhm(const ImageData &mean, bool full_res, std::vector<float> &scratch) {
+inline double stack_fwhm(const ImageData &mean, int bin, std::vector<float> &scratch) {
     const auto &green = mean.planes[1];
     auto sample = [&](int x, int y, bool &) { return green[y*mean.w+x]; };
-    if (!full_res)
-        return measure_focus<FocusGrid::BinnedStack>(green.data(), mean.w, mean.h, sample).fwhm;
+    if (bin != 1)
+        return measure_focus<FocusGrid::BinnedStack>(green.data(), mean.w, mean.h, sample, bin).fwhm;
 
     const int w = mean.w/2, h = mean.h/2;
     scratch.resize(size_t(w)*h);

@@ -29,7 +29,7 @@ struct Calibration {
         }
     }
 
-    FocusStats decode(const std::string &path, ImageData &img, double &seconds, bool full_res) {
+    FocusStats decode(const std::string &path, ImageData &img, double &seconds, int bin) {
         LibRaw raw;
         int rc = raw.open_file(path.c_str());
         if (!rc) rc = raw.unpack();
@@ -55,7 +55,7 @@ struct Calibration {
             float gain = flat.w ? flat.planes[0][k] : 1.f;
             return (pixels[y*pitch+x] - offset) * gain / 65535.f;
         };
-        const float *green = prepare_rggb(img, W, H, full_res, focus_green, sample);
+        const float *green = prepare_rggb(img, W, H, bin, focus_green, sample);
         return measure_focus(green,W/2,H/2,[&](int x,int y,bool &clipped){
             clipped |= limit > 0 && pixels[y*pitch+x] >= .98f*limit;
             return sample(x,y);
@@ -65,7 +65,7 @@ struct Calibration {
 
 int main(int argc, char **argv) {
     if (argc != 11) {
-        std::cerr << "Use ./livestack --cpp to start the native worker\n";
+        std::cerr << "Use ./livestack to start the native worker\n";
         return 2;
     }
     try {
@@ -74,7 +74,9 @@ int main(int argc, char **argv) {
         float stretch = std::stof(argv[5]), clip = std::stof(argv[6]);
         bool linked = std::stoi(argv[7]), rotate = std::stoi(argv[8]);
         int max_misses = std::stoi(argv[9]);
-        bool full_res = std::stoi(argv[10]);
+        int bin = std::stoi(argv[10]);
+        if (bin != 1 && bin != 2 && bin != 4)
+            throw std::invalid_argument("Unsupported bin factor (expected 1, 2, or 4)");
         LiveStack stack;
         double stack_width = 0;
         ImageData image;
@@ -90,22 +92,21 @@ int main(int argc, char **argv) {
             double seconds = 0;
             FocusStats focus;
             try {
-                focus = calibration.decode(path, image, seconds, full_res);
+                focus = calibration.decode(path, image, seconds, bin);
             } catch (const std::runtime_error &error) {
                 std::cerr << path << ": " << error.what() << '\n';
                 std::cout << "ERROR" << std::endl;
                 continue;
             }
             Alignment a;
-            std::string status = stack.add(image, focus.centroids, seconds, rotate, max_misses, a, full_res);
+            std::string status = stack.add(image, focus.centroids, seconds, rotate, max_misses, a, bin);
             if (status != "SKIPPED") {
-                stack_width = full_res && stack.count == 1 ? focus.fwhm
-                    : stack_fwhm(stack.mean, full_res, calibration.focus_green);
-                if (!render_stretched_jpg(stack.mean,argv[1],width,stretch,clip,linked))
+                stack_width = bin == 1 && stack.count == 1 ? focus.fwhm
+                    : stack_fwhm(stack.mean, bin, calibration.focus_green);
+                if (!render_stretched_ppm(stack.mean, argv[1], width, stretch, clip, linked))
                     throw std::runtime_error("Could not write live preview");
             }
-            int scale = full_res ? 2 : 1;
-            cv::Point2d center((image.w/scale-1)*.5, (image.h/scale-1)*.5);
+            cv::Point2d center((image.w*bin/2 - 1)*.5, (image.h*bin/2 - 1)*.5);
             auto shift = (a.map(center) - center) * 2;
             std::cout << status << ' ' << stack.count << ' ' << focus.stars << ' ' << focus.fwhm
                       << ' ' << stack.exposure << ' ' << shift.x << ' ' << shift.y
