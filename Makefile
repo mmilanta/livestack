@@ -12,13 +12,10 @@ QT_FLAGS  := $(shell pkg-config --cflags --libs Qt6Widgets)
 OPENCV    := $(shell pkg-config --exists opencv5 && echo opencv5 || echo opencv4)
 CV_FLAGS  := $(shell pkg-config --cflags --libs-only-L $(OPENCV)) -lopencv_core
 
-all: native-stack livestack-view
+all: livestack
 
-livestack-view: viewer.cpp
-	$(CXX) -O2 -std=c++17 -Wall -Wextra -fPIC $< -o $@ $(QT_FLAGS)
-
-native-stack: native_stack.cpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
-	$(CXX) $(CXXFLAGS) native_stack.cpp astro_render.cpp -o $@ $(PKG_FLAGS) $(CV_FLAGS)
+livestack: main.cpp viewer.hpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
+	$(CXX) $(CXXFLAGS) -fPIC main.cpp astro_render.cpp -o $@ $(PKG_FLAGS) $(CV_FLAGS) $(QT_FLAGS)
 
 test: tests/native_rotation.cpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
 	$(CXX) $(CXXFLAGS) -I. $< astro_render.cpp -o native-rotation-test $(PKG_FLAGS) $(CV_FLAGS)
@@ -27,6 +24,6 @@ test: tests/native_rotation.cpp native_stack.hpp bayer.hpp alignment.hpp focus.h
 test-native: test
 
 clean:
-	rm -f livestack-view native-stack native-rotation-test
+	rm -f livestack native-rotation-test
 
 .PHONY: all clean test test-native

@@ -1,13 +1,13 @@
 # LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher for RGGB Nikon NEF frames, powered by an in-memory C++ stacker (`native-stack`) and a lightweight native **Qt6** viewer (`livestack-view`).
+Minimal, low-latency auto-resetting live-stacking folder watcher for RGGB Nikon NEF frames — built as a single native **C++17 / Qt6** binary (`livestack`).
 
-- **Camera stays still:** Reads each incoming `.nef` directly with LibRaw, applies optional master dark/flat calibration, aligns with translation and rotation, stacks in memory at full native sensor resolution by default (or 2×2 / 4×4 binned with `--bin`), and updates the lossless display with focus metrics and a lag indicator.
+- **Camera stays still:** Reads each incoming `.nef` directly with LibRaw, applies optional master dark/flat calibration, aligns with translation and rotation, stacks in memory at full native sensor resolution by default (or 2×2 / 4×4 binned with `--bin`), and streams the stretched RGB image directly into the Qt6 viewer in memory with zero temp-file I/O.
 - **Camera moves / match fails:** Immediately displays the new frame and starts a new stack on it (or holds the previous stack for `--max-misses` consecutive misses).
 
 ## Dependencies
 
-- **Arch / Omarchy Linux:** `gphoto2`, `qt6-base`, `cfitsio`, `libraw`, `opencv`, `gcc`, `make`, `python3` (`mpv` optional, only for Live View focusing)
+- **Arch / Omarchy Linux:** `gphoto2`, `qt6-base`, `cfitsio`, `libraw`, `opencv`, `gcc`, `make` (`mpv` optional, only for Live View focusing)
 - **macOS (Homebrew):**
   ```bash
   brew install gphoto2 qt cfitsio libraw opencv pkg-config mpv
@@ -57,7 +57,7 @@ gphoto2 --stdout --capture-movie | mpv \
 
 ## 2. Live-Stacking Stream Mode (Auto-Resetting Night Vision)
 
-### Terminal 1 — Start the folder watcher (`livestack-view` opens immediately)
+### Terminal 1 — Start the folder watcher (`livestack` opens immediately)
 
 Full sensor resolution (default, `--bin 1`):
 
@@ -65,10 +65,10 @@ Full sensor resolution (default, `--bin 1`):
 ./livestack ~/Documents/astro/stream
 ```
 
-With matching calibration masters and full-resolution preview:
+With matching calibration masters:
 
 ```bash
-./livestack --width 0 ~/Documents/astro/stream \
+./livestack ~/Documents/astro/stream \
   --dark ~/Documents/astro/session1/masters/master_dark.fit \
   --flat ~/Documents/astro/session1/masters/master_flat.fit
 ```
@@ -93,24 +93,24 @@ Or streaming directly from an external SSD:
 
 ### How Resolution & Binning Work
 
-The C++ worker reads each new RGGB NEF directly with LibRaw and applies optional master dark/flat FITS calibration to the sensor samples:
+`livestack` reads each new RGGB NEF directly with LibRaw and applies optional master dark/flat FITS calibration to the sensor samples:
 - **`--bin 1` (default, full resolution):** bilinear demosaicing keeps each measured sample at its original sensor location and interpolates the two missing channels.
 - **`--bin 2`:** groups each 2×2 Bayer block into one RGB pixel (4× fewer pixels).
 - **`--bin 4`:** averages 2×2 Bayer blocks (4×4 sensor pixels) into one RGB pixel (16× fewer pixels).
 
-`--bin` controls the stack resolution; `--width` only limits the preview sent to the viewer. On the Nikon D810 the dimensions are:
+The viewer always displays the full stack resolution. On the Nikon D810 the dimensions are:
 
-| Mode | Stack and viewer with `--width 0` | Viewer with default `--width 2560` |
-| --- | --- | --- |
-| default (`--bin 1`) | 7380 × 4928 | 2460 × 1642 |
-| `--bin 2` | 3690 × 2464 | 1845 × 1232 |
-| `--bin 4` | 1845 × 1232 | 1845 × 1232 |
+| Mode | Stack & viewer resolution |
+| --- | --- |
+| default (`--bin 1`) | 7380 × 4928 |
+| `--bin 2` | 3690 × 2464 |
+| `--bin 4` | 1845 × 1232 |
 
 All modes locate stars on the same 2×2 green grid and align each frame to the first with translation and rotation. The viewer reports rotation, center shift, matched stars, residual RMS, and estimated FWHM (all in original sensor pixels). Use `--shift-only` to disable rotation or `--existing` to include NEFs already in the folder.
 
 By default (`--max-misses 1`), a failed match immediately displays the latest frame and makes it frame 1 of a new stack. Higher values hold the previous stack on screen and skip unmatched frames until the specified number of consecutive misses is reached.
 
-The stack stays in memory and is discarded on reset or exit. `--no-view` writes only the current `live.ppm` in the watched folder.
+The stack stays in memory and is discarded on reset or exit. `--no-view` runs headless without opening Qt and writes the current `live.ppm` in the watched folder.
 
 ### Terminal 2 — Capture into the watched folder
 
@@ -139,7 +139,7 @@ gphoto2 \
 
 - **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount)
 - **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
-- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full stack resolution), `--no-view`
+- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--no-view`
 
 ---
 

@@ -97,9 +97,26 @@ static void check_stack_focus() {
     }
 }
 
+static void check_stretch_stride() {
+    // Non-4-multiple width (5 px => 15 bytes/row) with 4-byte-aligned QImage stride (16 bytes).
+    ImageData img{5, 3, 3, {}};
+    for (int ch = 0; ch < 3; ++ch) {
+        img.planes[ch].resize(15);
+        for (int i = 0; i < 15; ++i) img.planes[ch][i] = 0.05f + 0.01f * i;
+    }
+    const size_t stride = 16;
+    std::vector<unsigned char> buf(stride * img.h, 0xA5);
+    stretch_rgb(img, 0.20f, -2.8f, false, buf.data(), stride);
+    for (int y = 0; y < img.h; ++y) {
+        assert(buf[y * stride + 15] == 0xA5); // padding byte untouched
+        assert(buf[y * stride + 0] <= buf[y * stride + 12]); // monotonic across row
+    }
+}
+
 int main() {
     check_bayer();
     check_stack_focus();
+    check_stretch_stride();
     auto ref = field(1);
     cv::Point2d center(255.5, 255.5);
     for (double degrees : {0., .005, -1.5, 6., 90., -152.}) {

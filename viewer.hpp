@@ -1,37 +1,97 @@
-#include <QApplication>
+#pragma once
+
 #include <QColor>
 #include <QFont>
 #include <QFontMetrics>
 #include <QImage>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
 #include <QPointF>
-#include <QSocketNotifier>
+#include <QString>
 #include <QWheelEvent>
 #include <QWidget>
 
 #include <algorithm>
 #include <cmath>
-#include <fcntl.h>
-#include <unistd.h>
+#include <functional>
+#include <utility>
 
 class LiveStackWindow : public QWidget {
 public:
-    LiveStackWindow() {
+    explicit LiveStackWindow(std::function<void()> onReset = {})
+        : onResetRequested(std::move(onReset)) {
         setWindowTitle("LiveStack");
         resize(1280, 820);
         setAttribute(Qt::WA_OpaquePaintEvent);
         setMouseTracking(true);
+    }
 
-        // Non-blocking stdin JSON-lines reader
-        int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        if (flags != -1) fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
-        notifier = new QSocketNotifier(STDIN_FILENO, QSocketNotifier::Read, this);
-        connect(notifier, &QSocketNotifier::activated, this, [this]() { readStdin(); });
+    void setWaiting(const QString &text) {
+        waitingText = text;
+        setWindowTitle("LiveStack — Waiting");
+        update();
+    }
+
+    void setIncoming(const QString &filename, int queued) {
+        isBusy = true;
+        incomingName = filename;
+        queuedCount = queued;
+        update();
+    }
+
+    void showFrame(QImage image, int count, int numStars, double frameFwhm,
+                   const QString &focus, const QString &status,
+                   bool slow, bool reset, int queued) {
+        isBusy = false;
+        incomingName.clear();
+        stackCount = count;
+        queuedCount = queued;
+        stars = numStars;
+        fwhm = frameFwhm;
+        focusText = focus;
+        statusLine = status;
+        isSlow = slow;
+        wasMiss = reset;
+
+        if (!image.isNull()) {
+            rawMainImage = std::move(image);
+            rebuildAdjustedPixmap();
+        }
+        QString title = (stackCount > 0)
+            ? QString("LiveStack — %1 stacked%2").arg(stackCount).arg(isSlow ? " [SLOW]" : "")
+            : "LiveStack";
+        setWindowTitle(title);
+        update();
+    }
+
+    void setIdle(const QString &status, bool slow, int queued, bool missed) {
+        isBusy = false;
+        incomingName.clear();
+        queuedCount = queued;
+        wasMiss = missed;
+        if (!status.isEmpty()) statusLine = status;
+        isSlow = slow;
+        update();
+    }
+
+    void showReset(int queued, const QString &text = "Stack reset — waiting for next image…") {
+        rawMainImage = QImage();
+        mainPixmap = QPixmap();
+        stackCount = 0;
+        queuedCount = queued;
+        stars = 0;
+        fwhm = 0.0;
+        focusText.clear();
+        isSlow = false;
+        wasMiss = false;
+        isBusy = false;
+        incomingName.clear();
+        statusLine.clear();
+        waitingText = text;
+        setWindowTitle("LiveStack — Waiting");
+        resetView();
     }
 
 protected:
@@ -53,7 +113,6 @@ protected:
             QRectF dst(cx - dw * 0.5, cy - dh * 0.5, dw, dh);
             p.drawPixmap(dst, mainPixmap, QRectF(mainPixmap.rect()));
         } else {
-            // Subtle empty state
             QFont f("Monospace", 13);
             p.setFont(f);
             p.setPen(QColor(135, 130, 140));
@@ -169,9 +228,7 @@ private:
     }
 
     void requestStackReset() {
-        const char msg[] = "{\"cmd\":\"reset\"}\n";
-        ssize_t unused = ::write(STDOUT_FILENO, msg, sizeof(msg) - 1);
-        (void)unused;
+        if (onResetRequested) onResetRequested();
         statusLine = "resetting…";
         wasMiss = false;
         isSlow = false;
@@ -285,99 +342,7 @@ private:
         drawFields(queuePart, muted);
     }
 
-    void readStdin() {
-        char buf[8192];
-        while (true) {
-            ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
-            if (n > 0) {
-                inBuf.append(buf, (int)n);
-            } else if (n == 0) {
-                // Parent closed stdin -> exit cleanly
-                notifier->setEnabled(false);
-                close();
-                return;
-            } else {
-                break;
-            }
-        }
-        int nl;
-        while ((nl = inBuf.indexOf('\n')) != -1) {
-            QByteArray line = inBuf.left(nl).trimmed();
-            inBuf.remove(0, nl + 1);
-            if (!line.isEmpty()) handleMessage(line);
-        }
-    }
-
-    void handleMessage(const QByteArray &line) {
-        QJsonParseError err;
-        QJsonDocument doc = QJsonDocument::fromJson(line, &err);
-        if (err.error != QJsonParseError::NoError || !doc.isObject()) return;
-        QJsonObject o = doc.object();
-        QString type = o.value("type").toString();
-
-        if (type == "waiting") {
-            waitingText = o.value("text").toString();
-            setWindowTitle("LiveStack — Waiting");
-            update();
-        } else if (type == "incoming" || type == "stacking") {
-            isBusy = true;
-            incomingName = o.value("file").toString();
-            queuedCount = o.value("queued").toInt(0);
-            update();
-        } else if (type == "frame") {
-            isBusy = false;
-            incomingName.clear();
-            stackCount = o.value("count").toInt();
-            queuedCount = o.value("queued").toInt(0);
-            stars = o.value("stars").toInt();
-            fwhm = o.value("fwhm").toDouble();
-            focusText = o.value("focus").toString();
-            statusLine = o.value("status").toString();
-            isSlow = o.value("slow").toBool();
-            wasMiss = o.value("reset").toBool() || o.value("missed").toBool();
-
-            QString imgPath = o.value("image").toString();
-            if (!imgPath.isEmpty()) {
-                QImage img(imgPath);
-                if (!img.isNull()) {
-                    rawMainImage = img;
-                    rebuildAdjustedPixmap();
-                }
-            }
-            QString title = (stackCount > 0)
-                ? QString("LiveStack — %1 stacked%2").arg(stackCount).arg(isSlow ? " [SLOW]" : "")
-                : "LiveStack";
-            setWindowTitle(title);
-            update();
-        } else if (type == "idle") {
-            isBusy = false;
-            incomingName.clear();
-            queuedCount = o.value("queued").toInt(0);
-            if (o.contains("missed")) wasMiss = o.value("missed").toBool();
-            if (o.contains("status")) statusLine = o.value("status").toString();
-            if (o.contains("slow")) isSlow = o.value("slow").toBool();
-            update();
-        } else if (type == "reset") {
-            rawMainImage = QImage();
-            mainPixmap = QPixmap();
-            stackCount = 0;
-            queuedCount = o.value("queued").toInt(0);
-            stars = 0;
-            fwhm = 0.0;
-            focusText.clear();
-            isSlow = false;
-            wasMiss = false;
-            isBusy = false;
-            incomingName.clear();
-            statusLine.clear();
-            waitingText = o.value("text").toString("Stack reset — waiting for next image…");
-            setWindowTitle("LiveStack — Waiting");
-            resetView();
-        } else if (type == "quit") {
-            close();
-        }
-    }
-
+    std::function<void()> onResetRequested;
     QImage rawMainImage;
     QPixmap mainPixmap;
     double brightness = 0.0;
@@ -399,15 +364,4 @@ private:
     QPointF panOffset{0, 0};
     bool dragging = false;
     QPointF lastMouse;
-
-    QByteArray inBuf;
-    QSocketNotifier *notifier = nullptr;
 };
-
-int main(int argc, char **argv) {
-    QApplication app(argc, argv);
-    app.setApplicationName("LiveStack");
-    LiveStackWindow win;
-    win.show();
-    return app.exec();
-}

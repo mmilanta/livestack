@@ -120,59 +120,18 @@ bool load_fits(const std::string &path, ImageData &img) {
     return true;
 }
 
-static bool write_ppm(const std::string &path, const std::vector<unsigned char> &rgb, int w, int h) {
-    std::string tmp = path + ".tmp";
-    FILE *fp = std::fopen(tmp.c_str(), "wb");
-    if (!fp) return false;
-    std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
-    size_t n = (size_t)w * h * 3;
-    bool ok = (std::fwrite(rgb.data(), 1, n, fp) == n);
-    std::fclose(fp);
-    if (!ok) {
-        std::remove(tmp.c_str());
-        return false;
-    }
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
-}
-
-bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
-                          int max_w, float target_bg, float shadow_clip, bool linked) {
-    int out_w = img.w;
-    int out_h = img.h;
-    int bin = 1;
-    if (max_w > 0 && img.w > max_w) {
-        bin = std::max(1, (img.w + max_w - 1) / max_w);
-        out_w = img.w / bin;
-        out_h = img.h / bin;
-    }
-
-    size_t out_n = (size_t)out_w * out_h;
-    std::vector<float> reduced[3];
-    const auto *ds = bin == 1 ? img.planes : reduced;
-    if (bin != 1) {
-        for (int ch = 0; ch < img.c; ++ch) {
-            reduced[ch].resize(out_n);
-            const float inv_area = 1.0f / (float)(bin * bin);
-            #pragma omp parallel for schedule(static)
-            for (int y = 0; y < out_h; ++y) {
-                for (int x = 0; x < out_w; ++x) {
-                    float sum = 0.0f;
-                    for (int dy = 0; dy < bin; ++dy) {
-                        const float *row = img.planes[ch].data() + (size_t)(y * bin + dy) * img.w + x * bin;
-                        for (int dx = 0; dx < bin; ++dx) sum += row[dx];
-                    }
-                    reduced[ch][(size_t)y * out_w + x] = sum * inv_area;
-                }
-            }
-        }
-    }
+void stretch_rgb(const ImageData &img, float target_bg, float shadow_clip, bool linked,
+                 unsigned char *dst, size_t row_stride) {
+    const int w = img.w;
+    const int h = img.h;
+    const size_t n = (size_t)w * h;
 
     float shadows[3] = {0, 0, 0};
     float midtones[3] = {0.5f, 0.5f, 0.5f};
     if (linked && img.c == 3) {
         // Use green channel stats across all 3 channels to preserve natural color balance
         float med = 0.0f, mad = 0.0f;
-        compute_stats(ds[1].data(), out_n, med, mad);
+        compute_stats(img.planes[1].data(), n, med, mad);
         float s = std::max(0.0f, med + shadow_clip * mad);
         float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
         float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
@@ -183,7 +142,7 @@ bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
     } else {
         for (int ch = 0; ch < img.c; ++ch) {
             float med = 0.0f, mad = 0.0f;
-            compute_stats(ds[ch].data(), out_n, med, mad);
+            compute_stats(img.planes[ch].data(), n, med, mad);
             float s = std::max(0.0f, med + shadow_clip * mad);
             float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
             float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
@@ -192,26 +151,57 @@ bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
         }
     }
 
-    std::vector<unsigned char> rgb(out_n * 3);
     #pragma omp parallel for schedule(static)
-    for (long long i = 0; i < (long long)out_n; ++i) {
+    for (int y = 0; y < h; ++y) {
+        unsigned char *out = dst + (size_t)y * row_stride;
+        const size_t row = (size_t)y * w;
         if (img.c == 3) {
-            for (int ch = 0; ch < 3; ++ch) {
-                float s = shadows[ch];
-                float v = (ds[ch][i] - s) / std::max(1e-6f, 1.0f - s);
-                v = mtf(v, midtones[ch]);
-                rgb[i * 3 + ch] = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+            const float *r = img.planes[0].data() + row;
+            const float *g = img.planes[1].data() + row;
+            const float *b = img.planes[2].data() + row;
+            const float inv0 = 1.0f / std::max(1e-6f, 1.0f - shadows[0]);
+            const float inv1 = 1.0f / std::max(1e-6f, 1.0f - shadows[1]);
+            const float inv2 = 1.0f / std::max(1e-6f, 1.0f - shadows[2]);
+            for (int x = 0; x < w; ++x) {
+                float v0 = mtf((r[x] - shadows[0]) * inv0, midtones[0]);
+                float v1 = mtf((g[x] - shadows[1]) * inv1, midtones[1]);
+                float v2 = mtf((b[x] - shadows[2]) * inv2, midtones[2]);
+                out[x * 3 + 0] = (unsigned char)(std::clamp(v0, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out[x * 3 + 1] = (unsigned char)(std::clamp(v1, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out[x * 3 + 2] = (unsigned char)(std::clamp(v2, 0.0f, 1.0f) * 255.0f + 0.5f);
             }
         } else {
-            float s = shadows[0];
-            float v = (ds[0][i] - s) / std::max(1e-6f, 1.0f - s);
-            v = mtf(v, midtones[0]);
-            unsigned char iv = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
-            rgb[i * 3 + 0] = iv;
-            rgb[i * 3 + 1] = iv;
-            rgb[i * 3 + 2] = iv;
+            const float *p = img.planes[0].data() + row;
+            const float inv0 = 1.0f / std::max(1e-6f, 1.0f - shadows[0]);
+            for (int x = 0; x < w; ++x) {
+                float v = mtf((p[x] - shadows[0]) * inv0, midtones[0]);
+                unsigned char iv = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+                out[x * 3 + 0] = iv;
+                out[x * 3 + 1] = iv;
+                out[x * 3 + 2] = iv;
+            }
         }
     }
+}
 
-    return write_ppm(outpath, rgb, out_w, out_h);
+bool write_ppm(const std::string &path, const unsigned char *rgb, int w, int h) {
+    std::string tmp = path + ".tmp";
+    FILE *fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    size_t n = (size_t)w * h * 3;
+    bool ok = (std::fwrite(rgb, 1, n, fp) == n);
+    std::fclose(fp);
+    if (!ok) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
+                          float target_bg, float shadow_clip, bool linked) {
+    std::vector<unsigned char> rgb((size_t)img.w * img.h * 3);
+    stretch_rgb(img, target_bg, shadow_clip, linked, rgb.data(), (size_t)img.w * 3);
+    return write_ppm(outpath, rgb.data(), img.w, img.h);
 }

@@ -13,5 +13,8 @@ struct ImageData {
 
 void compute_stats(const float *plane, size_t n, float &median, float &mad);
 bool load_fits(const std::string &path, ImageData &img);
+void stretch_rgb(const ImageData &img, float target_bg, float shadow_clip, bool linked,
+                 unsigned char *dst, size_t row_stride);
+bool write_ppm(const std::string &path, const unsigned char *rgb, int w, int h);
 bool render_stretched_ppm(const ImageData &img, const std::string &outpath,
-                          int max_w, float target_bg, float shadow_clip, bool linked);
+                          float target_bg, float shadow_clip, bool linked);

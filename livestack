@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ ! -x "$DIR/native-stack" || ! -x "$DIR/livestack-view" ]]; then
-  make -C "$DIR"
-fi
-exec python3 "$DIR/livestack.py" "$@"
