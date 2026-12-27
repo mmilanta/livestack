@@ -1,5 +1,7 @@
 #pragma once
 
+#include "astro_render.hpp"
+
 #include <QColor>
 #include <QFont>
 #include <QFontMetrics>
@@ -20,8 +22,13 @@
 
 class LiveStackWindow : public QWidget {
 public:
-    explicit LiveStackWindow(std::function<void()> onReset = {})
-        : onResetRequested(std::move(onReset)) {
+    explicit LiveStackWindow(std::function<void()> onReset = {},
+                             std::function<void(StretchMode)> onStretchChanged = {},
+                             StretchMode initialStretch = StretchMode::MTF)
+        : onResetRequested(std::move(onReset)),
+          onStretchChangedRequested(std::move(onStretchChanged)),
+          defaultStretch(initialStretch),
+          stretchMode(initialStretch) {
         setWindowTitle("LiveStack");
         resize(1280, 820);
         setAttribute(Qt::WA_OpaquePaintEvent);
@@ -64,6 +71,12 @@ public:
             : "LiveStack";
         setWindowTitle(title);
         update();
+    }
+
+    void updateImage(QImage image) {
+        if (image.isNull()) return;
+        rawMainImage = std::move(image);
+        rebuildAdjustedPixmap();
     }
 
     void setIdle(const QString &status, bool slow, int queued, bool missed) {
@@ -181,6 +194,9 @@ protected:
             case Qt::Key_R:
                 if (!e->isAutoRepeat()) requestStackReset();
                 break;
+            case Qt::Key_S:
+                if (!e->isAutoRepeat()) cycleStretchMode();
+                break;
             case Qt::Key_H:
                 showHud = !showHud;
                 update();
@@ -214,6 +230,10 @@ protected:
             case Qt::Key_0:
                 brightness = 0.0;
                 contrast = 1.0;
+                if (stretchMode != defaultStretch) {
+                    stretchMode = defaultStretch;
+                    if (onStretchChangedRequested) onStretchChangedRequested(stretchMode);
+                }
                 rebuildAdjustedPixmap();
                 break;
             default:
@@ -232,6 +252,12 @@ private:
         statusLine = "resetting…";
         wasMiss = false;
         isSlow = false;
+        update();
+    }
+
+    void cycleStretchMode() {
+        stretchMode = static_cast<StretchMode>((int(stretchMode) + 1) % 4);
+        if (onStretchChangedRequested) onStretchChangedRequested(stretchMode);
         update();
     }
 
@@ -278,13 +304,13 @@ private:
     }
 
     void drawShortcutHint(QPainter &p) {
-        QString tone;
+        QString badges = QString("  [%1]").arg(stretch_mode_name(stretchMode));
         if (std::fabs(brightness) >= 1e-4 || std::fabs(contrast - 1.0) >= 1e-4) {
-            tone = QString("  [C:%1% B:%2%]")
-                       .arg((int)std::lround(contrast * 100))
-                       .arg((int)std::lround(brightness * 100));
+            badges += QString("  [C:%1% B:%2%]")
+                          .arg((int)std::lround(contrast * 100))
+                          .arg((int)std::lround(brightness * 100));
         }
-        QString line = "F Fit · R Reset stack · 1/2 Contrast · 3/4 Bright · 0 Tone · H HUD · Q Quit" + tone;
+        QString line = "F Fit · R Reset stack · S Stretch · 1/2 Contrast · 3/4 Bright · 0 Reset · H HUD · Q Quit" + badges;
 
         QFont f("Monospace", 9);
         p.setFont(f);
@@ -349,6 +375,9 @@ private:
     }
 
     std::function<void()> onResetRequested;
+    std::function<void(StretchMode)> onStretchChangedRequested;
+    StretchMode defaultStretch = StretchMode::MTF;
+    StretchMode stretchMode = StretchMode::MTF;
     QImage rawMainImage;
     QPixmap mainPixmap;
     double brightness = 0.0;

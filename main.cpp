@@ -50,7 +50,7 @@ struct Config {
     bool existing = false;
     float stretch = 0.20f;
     float clip = -2.8f;
-    bool linked = false;
+    StretchMode stretch_mode = StretchMode::MTF;
     bool no_view = false;
 };
 
@@ -67,7 +67,8 @@ static void print_help(std::ostream &out) {
 R"(usage: livestack [-h] [--bin {1,2,4}] [--dark DARK] [--flat FLAT]
                  [--shift-only] [--max-misses MAX_MISSES]
                  [--max-frames MAX_FRAMES] [--rolling ROLLING] [--existing]
-                 [--stretch STRETCH] [--clip CLIP] [--linked] [--no-view]
+                 [--stretch TARGET] [--clip SIGMAS]
+                 [--stretch-mode {mtf,asinh,log,linear}] [--no-view]
                  [dir]
 
 Watch a folder and live-stack incoming RGGB NEF images in C++ with Qt.
@@ -97,7 +98,7 @@ Reset & file handling:
 Stretch & viewer:
   --stretch TARGET      AutoStretch target background (0.05-0.50, default: 0.20)
   --clip SIGMAS         Shadow clip in sigmas (default: -2.8)
-  --linked              Linked RGB stretch (preserve natural color balance)
+  --stretch-mode MODE   Stretch curve: mtf, asinh, log, or linear (default: mtf)
   --no-view             Headless mode; do not open UI window, write live.ppm
 )";
 }
@@ -194,8 +195,16 @@ static bool parse_args(int argc, char **argv, Config &cfg) {
                 std::cerr << "livestack: error: invalid --clip value\n";
                 return false;
             }
-        } else if (arg == "--linked") {
-            cfg.linked = true;
+        } else if (name == "--stretch-mode") {
+            if (!require_value(i, arg, val)) return false;
+            if (val == "mtf") cfg.stretch_mode = StretchMode::MTF;
+            else if (val == "asinh") cfg.stretch_mode = StretchMode::Asinh;
+            else if (val == "log") cfg.stretch_mode = StretchMode::Log;
+            else if (val == "linear") cfg.stretch_mode = StretchMode::Linear;
+            else {
+                std::cerr << "livestack: error: --stretch-mode must be mtf, asinh, log, or linear\n";
+                return false;
+            }
         } else if (arg == "--no-view") {
             cfg.no_view = true;
         } else if (!arg.empty() && arg[0] == '-') {
@@ -309,8 +318,10 @@ static std::string format_motion(double exposure, double dx, double dy,
 }
 
 static void run_worker(const Config &cfg, Calibration &calibration,
-                       LiveStackWindow *win, std::atomic<bool> &reset_requested) {
+                       LiveStackWindow *win, std::atomic<bool> &reset_requested,
+                       std::atomic<int> &desired_stretch) {
     const fs::path live_preview = cfg.watch_dir / "live.ppm";
+    StretchMode mode = static_cast<StretchMode>(desired_stretch.load());
 
     DirWatcher watcher(cfg.watch_dir, cfg.existing);
     if (!cfg.existing && watcher.skipped_initial() > 0) {
@@ -371,17 +382,36 @@ static void run_worker(const Config &cfg, Calibration &calibration,
         std::cout << "[" << now_hms() << "] Manual reset (was " << prev << "f)" << std::endl;
     };
 
+    auto handle_stretch_change = [&]() {
+        StretchMode target = static_cast<StretchMode>(desired_stretch.load());
+        if (target == mode) return;
+        mode = target;
+        std::cout << "[" << now_hms() << "] Stretch: "
+                  << stretch_mode_name(mode) << std::endl;
+        if (win && stack.count > 0) {
+            QImage qimg(stack.mean.w, stack.mean.h, QImage::Format_RGB32);
+            if (!qimg.isNull()) {
+                stretch_rgb32(stack.mean, cfg.stretch, cfg.clip, mode,
+                              qimg.bits(), size_t(qimg.bytesPerLine()));
+                QMetaObject::invokeMethod(win, [win, img = std::move(qimg)]() mutable {
+                    win->updateImage(std::move(img));
+                }, Qt::QueuedConnection);
+            }
+        }
+    };
+
     std::cout << "Ready. Take pictures into the folder ("
-              << (win ? "R in viewer to reset stack, " : "")
+              << (win ? "R reset stack, S stretch, 0 reset tone/stretch, " : "")
               << "Ctrl+C to quit)." << std::endl;
 
     while (g_running) {
         if (reset_requested.exchange(false))
             perform_manual_reset();
+        handle_stretch_change();
 
         InputEntry latest;
         int dropped_now = 0;
-        if (!watcher.next(latest, dropped_now, 100, g_running))
+        if (!watcher.next(latest, dropped_now, 50, g_running))
             continue;
         total_dropped += dropped_now;
 
@@ -443,6 +473,12 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             continue;
         }
 
+        if (StretchMode target = static_cast<StretchMode>(desired_stretch.load()); target != mode) {
+            mode = target;
+            std::cout << "[" << now_hms() << "] Stretch: "
+                      << stretch_mode_name(mode) << std::endl;
+        }
+
         double stack_width = 0;
         QImage qimg;
         if (state != "SKIPPED") {
@@ -455,11 +491,11 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                     std::cerr << "Could not allocate preview image buffer\n";
                     continue;
                 }
-                stretch_rgb32(stack.mean, cfg.stretch, cfg.clip, cfg.linked,
+                stretch_rgb32(stack.mean, cfg.stretch, cfg.clip, mode,
                               qimg.bits(), size_t(qimg.bytesPerLine()));
             } else {
                 if (!render_stretched_ppm(stack.mean, live_preview.string(),
-                                          cfg.stretch, cfg.clip, cfg.linked)) {
+                                          cfg.stretch, cfg.clip, mode)) {
                     std::cerr << "Could not write " << live_preview.string() << std::endl;
                     continue;
                 }
@@ -535,9 +571,10 @@ int main(int argc, char **argv) {
 
         Calibration calibration(cfg.dark, cfg.flat);
         std::atomic<bool> reset_requested{false};
+        std::atomic<int> desired_stretch{int(cfg.stretch_mode)};
 
         if (cfg.no_view) {
-            run_worker(cfg, calibration, nullptr, reset_requested);
+            run_worker(cfg, calibration, nullptr, reset_requested, desired_stretch);
             std::cout << "\nStopping..." << std::endl;
             return 0;
         }
@@ -547,7 +584,9 @@ int main(int argc, char **argv) {
         QApplication app(qt_argc, qt_argv);
         app.setApplicationName("LiveStack");
 
-        LiveStackWindow win([&]() { reset_requested = true; });
+        LiveStackWindow win([&]() { reset_requested = true; },
+                            [&](StretchMode m) { desired_stretch = int(m); },
+                            cfg.stretch_mode);
         win.setWaiting(QString("Watching %1 — waiting for images...")
                            .arg(QString::fromStdString(cfg.watch_dir.string())));
         win.show();
@@ -561,7 +600,7 @@ int main(int argc, char **argv) {
         sig_timer.start(100);
 
         std::thread worker([&]() {
-            run_worker(cfg, calibration, &win, reset_requested);
+            run_worker(cfg, calibration, &win, reset_requested, desired_stretch);
         });
 
         int rc = app.exec();

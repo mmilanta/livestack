@@ -81,8 +81,8 @@ Bin 2×2 or 4×4 pixels together for faster stacking and lower memory usage:
 ```
 
 **Viewer shortcuts (also shown in the bottom-left corner):**
-- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit · `R` reset stack
-- `1` / `2` contrast · `3` / `4` brightness · `0` reset tone
+- `Scroll` / `+` / `-` zoom · `Drag` pan · `F` / double-click fit · `R` reset stack · `S` cycle stretch (`MTF` / `Asinh` / `Log` / `Linear`)
+- `1` / `2` contrast · `3` / `4` brightness · `0` reset tone & stretch
 - `H` toggle HUD · `Q` / `Esc` quit
 
 Or streaming directly from an external SSD:
@@ -139,7 +139,7 @@ gphoto2 \
 
 - **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount)
 - **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
-- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--no-view`
+- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--stretch-mode mtf|asinh|log|linear`, `--no-view`
 
 ---
 
