@@ -14,10 +14,10 @@ CV_FLAGS  := $(shell pkg-config --cflags --libs-only-L $(OPENCV)) -lopencv_core
 
 all: livestack
 
-livestack: main.cpp viewer.hpp nef_decode.hpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
+livestack: main.cpp viewer.hpp dir_watcher.hpp nef_decode.hpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
 	$(CXX) $(CXXFLAGS) -fPIC main.cpp astro_render.cpp -o $@ $(PKG_FLAGS) $(CV_FLAGS) $(QT_FLAGS)
 
-test: tests/native_rotation.cpp nef_decode.hpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
+test: tests/native_rotation.cpp dir_watcher.hpp nef_decode.hpp native_stack.hpp bayer.hpp alignment.hpp focus.hpp astro_render.cpp astro_render.hpp
 	$(CXX) $(CXXFLAGS) -I. $< astro_render.cpp -o native-rotation-test $(PKG_FLAGS) $(CV_FLAGS)
 	./native-rotation-test
 

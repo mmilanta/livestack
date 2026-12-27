@@ -1,4 +1,5 @@
 #include "bayer.hpp"
+#include "dir_watcher.hpp"
 #include "focus.hpp"
 #include "native_stack.hpp"
 #include "nef_decode.hpp"
@@ -26,7 +27,6 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -276,61 +276,6 @@ struct Calibration {
     }
 };
 
-struct InputEntry {
-    fs::file_time_type mtime;
-    fs::path path;
-    std::string name;
-};
-
-static bool is_nef_extension(const fs::path &p) {
-    std::string ext = p.extension().string();
-    for (char &c : ext)
-        if (c >= 'A' && c <= 'Z') c = char(c + 32);
-    return ext == ".nef";
-}
-
-static std::vector<InputEntry> list_inputs(const fs::path &watch_dir) {
-    std::vector<InputEntry> files;
-    std::error_code ec;
-    for (const auto &entry : fs::directory_iterator(watch_dir, ec)) {
-        std::error_code fec;
-        if (!entry.is_regular_file(fec) || fec) continue;
-        const auto &p = entry.path();
-        std::string name = p.filename().string();
-        if (name.rfind("live.", 0) == 0 || !is_nef_extension(p)) continue;
-        auto mt = entry.last_write_time(fec);
-        if (fec) continue;
-        files.push_back({mt, p, std::move(name)});
-    }
-    std::sort(files.begin(), files.end(), [](const InputEntry &a, const InputEntry &b) {
-        if (a.mtime != b.mtime) return a.mtime < b.mtime;
-        return a.name < b.name;
-    });
-    return files;
-}
-
-static bool wait_stable(const fs::path &path, double timeout_s = 10.0) {
-    const auto end = SteadyClock::now() + std::chrono::duration<double>(timeout_s);
-    std::uintmax_t last_sz = 0;
-    bool have_last = false;
-    int stable = 0;
-    while (g_running && SteadyClock::now() < end) {
-        std::error_code ec;
-        auto sz = fs::file_size(path, ec);
-        if (ec) return false;
-        if (sz > 10000 && have_last && sz == last_sz) {
-            if (++stable >= 2) return true;
-        } else {
-            stable = 0;
-        }
-        last_sz = sz;
-        have_last = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    std::error_code ec;
-    return g_running && fs::exists(path, ec) && fs::file_size(path, ec) > 10000;
-}
-
 static std::string now_hms() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
@@ -367,14 +312,10 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                        LiveStackWindow *win, std::atomic<bool> &reset_requested) {
     const fs::path live_preview = cfg.watch_dir / "live.ppm";
 
-    std::unordered_set<std::string> seen;
-    auto initial = list_inputs(cfg.watch_dir);
-    if (!cfg.existing) {
-        for (const auto &e : initial) seen.insert(e.name);
-        if (!initial.empty()) {
-            std::cout << "Skipping " << initial.size()
-                      << " existing files (pass --existing to stack them)." << std::endl;
-        }
+    DirWatcher watcher(cfg.watch_dir, cfg.existing);
+    if (!cfg.existing && watcher.skipped_initial() > 0) {
+        std::cout << "Skipping " << watcher.skipped_initial()
+                  << " existing files (pass --existing to stack them)." << std::endl;
     }
 
     LiveStack stack;
@@ -385,12 +326,7 @@ static void run_worker(const Config &cfg, Calibration &calibration,
     double cadence_s = 0.0;
     int total_dropped = 0;
 
-    auto count_queued = [&]() -> int {
-        int q = 0;
-        for (const auto &e : list_inputs(cfg.watch_dir))
-            if (!seen.count(e.name)) ++q;
-        return q;
-    };
+    auto count_queued = [&]() -> int { return watcher.count_queued(); };
 
     auto timing_status = [&](double proc_s, int dropped_now, bool &is_slow, int &queued_now) {
         queued_now = count_queued();
@@ -443,26 +379,11 @@ static void run_worker(const Config &cfg, Calibration &calibration,
         if (reset_requested.exchange(false))
             perform_manual_reset();
 
-        std::vector<InputEntry> unseen;
-        for (auto &e : list_inputs(cfg.watch_dir))
-            if (!seen.count(e.name)) unseen.push_back(std::move(e));
-        if (unseen.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            continue;
-        }
-
-        int dropped_now = 0;
         InputEntry latest;
-        if (!cfg.existing && unseen.size() > 1) {
-            dropped_now = int(unseen.size()) - 1;
-            total_dropped += dropped_now;
-            for (size_t i = 0; i + 1 < unseen.size(); ++i)
-                seen.insert(unseen[i].name);
-            latest = std::move(unseen.back());
-        } else {
-            latest = std::move(unseen.front());
-        }
-        seen.insert(latest.name);
+        int dropped_now = 0;
+        if (!watcher.next(latest, dropped_now, 100, g_running))
+            continue;
+        total_dropped += dropped_now;
 
         if (win) {
             QString fname = QString::fromStdString(latest.name);
@@ -470,16 +391,6 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             QMetaObject::invokeMethod(win, [win, fname, q]() {
                 win->setIncoming(fname, q);
             }, Qt::QueuedConnection);
-        }
-
-        if (!wait_stable(latest.path)) {
-            if (win && g_running) {
-                int q = count_queued();
-                QMetaObject::invokeMethod(win, [win, q]() {
-                    win->setIdle("", false, q, false);
-                }, Qt::QueuedConnection);
-            }
-            continue;
         }
 
         std::error_code mtec;

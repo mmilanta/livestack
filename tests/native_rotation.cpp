@@ -1,9 +1,12 @@
 #include "native_stack.hpp"
 #include "bayer.hpp"
+#include "dir_watcher.hpp"
 #include "focus.hpp"
 #include "nef_decode.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -206,11 +209,76 @@ static void check_nikon_lossless() {
     test_bps(14, kTree14, nikon_lossless_tables_14());
 }
 
+static void check_dir_watcher() {
+    fs::path tmp = fs::temp_directory_path() / ("livestack_watch_test_" + std::to_string(::getpid()));
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+
+    auto write_file = [](const fs::path &p, size_t nbytes) {
+        std::ofstream f(p, std::ios::binary);
+        std::string payload(nbytes, 'X');
+        f.write(payload.data(), std::streamsize(payload.size()));
+    };
+
+    // Pre-existing file should be skipped in live mode.
+    write_file(tmp / "old.nef", 12000);
+    DirWatcher live(tmp, false);
+#ifdef __linux__
+    assert(live.using_inotify());
+#endif
+    assert(live.skipped_initial() == 1);
+
+    std::atomic<bool> running{true};
+    InputEntry got;
+    int dropped = 0;
+
+    // Non-NEF, live.*, and tiny files must be ignored.
+    write_file(tmp / "ignore.txt", 12000);
+    write_file(tmp / "live.nef", 12000);
+    write_file(tmp / "tiny.nef", 100);
+    assert(!live.next(got, dropped, 20, running));
+
+    // Rewriting tiny.nef to >10 KB must be picked up immediately via IN_CLOSE_WRITE.
+    std::chrono::steady_clock::time_point closed_at;
+    std::thread writer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        write_file(tmp / "tiny.nef", 16000);
+        closed_at = std::chrono::steady_clock::now();
+    });
+    assert(live.next(got, dropped, 1000, running));
+    auto woke_at = std::chrono::steady_clock::now();
+    writer.join();
+    double wake_ms = std::chrono::duration<double, std::milli>(woke_at - closed_at).count();
+    assert(got.name == "tiny.nef" && dropped == 0);
+    assert(wake_ms < 50.0);
+
+    // Atomic rename (IN_MOVED_TO) + live drop of older queued files.
+    fs::path staging = tmp / "staged.tmp";
+    write_file(staging, 16000);
+    fs::rename(staging, tmp / "frame1.nef");
+    write_file(tmp / "frame2.nef", 16000);
+    assert(live.next(got, dropped, 500, running));
+    assert(got.name == "frame2.nef" && dropped == 1);
+
+    // --existing mode delivers pre-existing files without dropping.
+    DirWatcher replay(tmp, true);
+    int seen_count = 0;
+    while (replay.next(got, dropped, 10, running)) {
+        assert(dropped == 0);
+        ++seen_count;
+    }
+    assert(seen_count == 4); // old, tiny, frame1, frame2
+
+    fs::remove_all(tmp);
+    std::cout << "DirWatcher inotify wakeup latency: " << wake_ms << " ms\n";
+}
+
 int main() {
     check_bayer();
     check_stack_focus();
     check_stretch_stride();
     check_nikon_lossless();
+    check_dir_watcher();
     auto ref = field(1);
     cv::Point2d center(255.5, 255.5);
     for (double degrees : {0., .005, -1.5, 6., 90., -152.}) {
