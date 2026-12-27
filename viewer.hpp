@@ -253,12 +253,18 @@ private:
             double v = (i / 255.0 - 0.5) * contrast + 0.5 + brightness;
             lut[i] = (unsigned char)std::clamp((int)std::lround(v * 255.0), 0, 255);
         }
-        QImage adj = rawMainImage.convertToFormat(QImage::Format_RGB888);
+        QImage adj = rawMainImage.convertToFormat(QImage::Format_RGB32);
         const int h = adj.height();
-        const int w3 = adj.width() * 3;
+        const int w = adj.width();
         for (int y = 0; y < h; ++y) {
-            unsigned char *row = adj.scanLine(y);
-            for (int x = 0; x < w3; ++x) row[x] = lut[row[x]];
+            auto *row = reinterpret_cast<unsigned int *>(adj.scanLine(y));
+            for (int x = 0; x < w; ++x) {
+                unsigned int px = row[x];
+                unsigned int r = lut[(px >> 16) & 0xFFu];
+                unsigned int g = lut[(px >> 8) & 0xFFu];
+                unsigned int b = lut[px & 0xFFu];
+                row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
         }
         mainPixmap = QPixmap::fromImage(adj);
         update();

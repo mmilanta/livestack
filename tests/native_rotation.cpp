@@ -115,6 +115,15 @@ static void check_stretch_stride() {
         assert(buf[y * stride + 15] == 0xA5); // padding byte untouched
         assert(buf[y * stride + 0] <= buf[y * stride + 12]); // monotonic across row
     }
+    std::vector<unsigned char> buf32(size_t(img.w) * 4 * img.h, 0);
+    stretch_rgb32(img, 0.20f, -2.8f, false, buf32.data(), size_t(img.w) * 4);
+    for (int y = 0; y < img.h; ++y) {
+        const auto *row = reinterpret_cast<const unsigned int *>(buf32.data() + size_t(y) * img.w * 4);
+        assert((row[0] >> 24) == 0xFFu);
+        assert(((row[0] >> 16) & 0xFFu) == buf[y * stride + 0]);
+        assert(((row[0] >> 8) & 0xFFu) == buf[y * stride + 1]);
+        assert((row[0] & 0xFFu) == buf[y * stride + 2]);
+    }
 }
 
 static void check_nikon_lossless() {

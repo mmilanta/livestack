@@ -120,24 +120,36 @@ bool load_fits(const std::string &path, ImageData &img) {
     return true;
 }
 
-void stretch_rgb(const ImageData &img, float target_bg, float shadow_clip, bool linked,
-                 unsigned char *dst, size_t row_stride) {
-    const int w = img.w;
-    const int h = img.h;
-    const size_t n = (size_t)w * h;
-
+struct StretchParams {
     float shadows[3] = {0, 0, 0};
+    float scale[3] = {65535.f, 65535.f, 65535.f};
+    unsigned char lut[3][65536];
+};
+
+static void build_stretch_params(const ImageData &img, float target_bg, float shadow_clip,
+                                 bool linked, StretchParams &sp) {
+    const size_t n = (size_t)img.w * img.h;
     float midtones[3] = {0.5f, 0.5f, 0.5f};
+
+    auto build_lut = [](unsigned char *dst, float m) {
+        constexpr float inv = 1.0f / 65535.0f;
+        for (int i = 0; i < 65536; ++i) {
+            float v = mtf(i * inv, m);
+            dst[i] = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+        }
+    };
+
     if (linked && img.c == 3) {
-        // Use green channel stats across all 3 channels to preserve natural color balance
         float med = 0.0f, mad = 0.0f;
         compute_stats(img.planes[1].data(), n, med, mad);
         float s = std::max(0.0f, med + shadow_clip * mad);
         float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
         float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
+        float sc = 65535.0f / std::max(1e-6f, 1.0f - s);
+        build_lut(sp.lut[0], m);
         for (int ch = 0; ch < 3; ++ch) {
-            shadows[ch] = s;
-            midtones[ch] = m;
+            sp.shadows[ch] = s;
+            sp.scale[ch] = sc;
         }
     } else {
         for (int ch = 0; ch < img.c; ++ch) {
@@ -145,40 +157,91 @@ void stretch_rgb(const ImageData &img, float target_bg, float shadow_clip, bool 
             compute_stats(img.planes[ch].data(), n, med, mad);
             float s = std::max(0.0f, med + shadow_clip * mad);
             float norm_med = std::clamp((med - s) / std::max(1e-6f, 1.0f - s), 1e-5f, 0.9999f);
-            float m = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
-            shadows[ch] = s;
-            midtones[ch] = m;
+            midtones[ch] = std::clamp(mtf(norm_med, target_bg), 1e-5f, 0.9999f);
+            sp.shadows[ch] = s;
+            sp.scale[ch] = 65535.0f / std::max(1e-6f, 1.0f - s);
+            build_lut(sp.lut[ch], midtones[ch]);
         }
     }
+}
+
+void stretch_rgb(const ImageData &img, float target_bg, float shadow_clip, bool linked,
+                 unsigned char *dst, size_t row_stride) {
+    const int w = img.w;
+    const int h = img.h;
+    StretchParams sp;
+    build_stretch_params(img, target_bg, shadow_clip, linked, sp);
+    const unsigned char *l0 = sp.lut[0];
+    const unsigned char *l1 = (linked && img.c == 3) ? sp.lut[0] : sp.lut[1];
+    const unsigned char *l2 = (linked && img.c == 3) ? sp.lut[0] : sp.lut[2];
 
     #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y) {
-        unsigned char *out = dst + (size_t)y * row_stride;
+        unsigned char *__restrict out = dst + (size_t)y * row_stride;
         const size_t row = (size_t)y * w;
         if (img.c == 3) {
-            const float *r = img.planes[0].data() + row;
-            const float *g = img.planes[1].data() + row;
-            const float *b = img.planes[2].data() + row;
-            const float inv0 = 1.0f / std::max(1e-6f, 1.0f - shadows[0]);
-            const float inv1 = 1.0f / std::max(1e-6f, 1.0f - shadows[1]);
-            const float inv2 = 1.0f / std::max(1e-6f, 1.0f - shadows[2]);
+            const float *__restrict r = img.planes[0].data() + row;
+            const float *__restrict g = img.planes[1].data() + row;
+            const float *__restrict b = img.planes[2].data() + row;
+            const float s0 = sp.shadows[0], sc0 = sp.scale[0];
+            const float s1 = sp.shadows[1], sc1 = sp.scale[1];
+            const float s2 = sp.shadows[2], sc2 = sp.scale[2];
             for (int x = 0; x < w; ++x) {
-                float v0 = mtf((r[x] - shadows[0]) * inv0, midtones[0]);
-                float v1 = mtf((g[x] - shadows[1]) * inv1, midtones[1]);
-                float v2 = mtf((b[x] - shadows[2]) * inv2, midtones[2]);
-                out[x * 3 + 0] = (unsigned char)(std::clamp(v0, 0.0f, 1.0f) * 255.0f + 0.5f);
-                out[x * 3 + 1] = (unsigned char)(std::clamp(v1, 0.0f, 1.0f) * 255.0f + 0.5f);
-                out[x * 3 + 2] = (unsigned char)(std::clamp(v2, 0.0f, 1.0f) * 255.0f + 0.5f);
+                int i0 = (int)std::clamp((r[x] - s0) * sc0, 0.0f, 65535.0f);
+                int i1 = (int)std::clamp((g[x] - s1) * sc1, 0.0f, 65535.0f);
+                int i2 = (int)std::clamp((b[x] - s2) * sc2, 0.0f, 65535.0f);
+                out[x * 3 + 0] = l0[i0];
+                out[x * 3 + 1] = l1[i1];
+                out[x * 3 + 2] = l2[i2];
             }
         } else {
-            const float *p = img.planes[0].data() + row;
-            const float inv0 = 1.0f / std::max(1e-6f, 1.0f - shadows[0]);
+            const float *__restrict p = img.planes[0].data() + row;
+            const float s0 = sp.shadows[0], sc0 = sp.scale[0];
             for (int x = 0; x < w; ++x) {
-                float v = mtf((p[x] - shadows[0]) * inv0, midtones[0]);
-                unsigned char iv = (unsigned char)(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+                int i0 = (int)std::clamp((p[x] - s0) * sc0, 0.0f, 65535.0f);
+                unsigned char iv = l0[i0];
                 out[x * 3 + 0] = iv;
                 out[x * 3 + 1] = iv;
                 out[x * 3 + 2] = iv;
+            }
+        }
+    }
+}
+
+void stretch_rgb32(const ImageData &img, float target_bg, float shadow_clip, bool linked,
+                   unsigned char *dst, size_t row_stride) {
+    const int w = img.w;
+    const int h = img.h;
+    StretchParams sp;
+    build_stretch_params(img, target_bg, shadow_clip, linked, sp);
+    const unsigned char *l0 = sp.lut[0];
+    const unsigned char *l1 = (linked && img.c == 3) ? sp.lut[0] : sp.lut[1];
+    const unsigned char *l2 = (linked && img.c == 3) ? sp.lut[0] : sp.lut[2];
+
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < h; ++y) {
+        auto *__restrict out = reinterpret_cast<unsigned int *>(dst + (size_t)y * row_stride);
+        const size_t row = (size_t)y * w;
+        if (img.c == 3) {
+            const float *__restrict r = img.planes[0].data() + row;
+            const float *__restrict g = img.planes[1].data() + row;
+            const float *__restrict b = img.planes[2].data() + row;
+            const float s0 = sp.shadows[0], sc0 = sp.scale[0];
+            const float s1 = sp.shadows[1], sc1 = sp.scale[1];
+            const float s2 = sp.shadows[2], sc2 = sp.scale[2];
+            for (int x = 0; x < w; ++x) {
+                int i0 = (int)std::clamp((r[x] - s0) * sc0, 0.0f, 65535.0f);
+                int i1 = (int)std::clamp((g[x] - s1) * sc1, 0.0f, 65535.0f);
+                int i2 = (int)std::clamp((b[x] - s2) * sc2, 0.0f, 65535.0f);
+                out[x] = 0xFF000000u | (unsigned(l0[i0]) << 16) | (unsigned(l1[i1]) << 8) | unsigned(l2[i2]);
+            }
+        } else {
+            const float *__restrict p = img.planes[0].data() + row;
+            const float s0 = sp.shadows[0], sc0 = sp.scale[0];
+            for (int x = 0; x < w; ++x) {
+                int i0 = (int)std::clamp((p[x] - s0) * sc0, 0.0f, 65535.0f);
+                unsigned iv = l0[i0];
+                out[x] = 0xFF000000u | (iv << 16) | (iv << 8) | iv;
             }
         }
     }

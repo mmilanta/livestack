@@ -450,13 +450,13 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                 ? focus.fwhm
                 : stack_fwhm(stack.mean, cfg.bin, calibration.focus_green);
             if (win) {
-                qimg = QImage(stack.mean.w, stack.mean.h, QImage::Format_RGB888);
+                qimg = QImage(stack.mean.w, stack.mean.h, QImage::Format_RGB32);
                 if (qimg.isNull()) {
                     std::cerr << "Could not allocate preview image buffer\n";
                     continue;
                 }
-                stretch_rgb(stack.mean, cfg.stretch, cfg.clip, cfg.linked,
-                            qimg.bits(), size_t(qimg.bytesPerLine()));
+                stretch_rgb32(stack.mean, cfg.stretch, cfg.clip, cfg.linked,
+                              qimg.bits(), size_t(qimg.bytesPerLine()));
             } else {
                 if (!render_stretched_ppm(stack.mean, live_preview.string(),
                                           cfg.stretch, cfg.clip, cfg.linked)) {
