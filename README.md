@@ -1,25 +1,29 @@
 # LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher for any RAW DSLR, mirrorless, or astro FITS camera, powered by headless **Siril** (`siril-cli -p`), a single-pass C++ native Bayer CFA FITS / AutoStretch renderer, and a lightweight native **Qt6** viewer (`livestack-view`).
+Minimal, low-latency auto-resetting live-stacking folder watcher for RGGB Nikon NEF frames, powered by an in-memory C++ stacker (`native-stack`) and a lightweight native **Qt6** viewer (`livestack-view`).
 
-- **Camera stays still:** Siril aligns and stacks each incoming RAW (`.nef`, `.cr2`, `.cr3`, `.arw`, `.raf`, `.orf`, `.rw2`, `.pef`, `.dng`) or `.fit`/`.fits` frame at full native sensor quality and updates the lossless display with a persistent stack counter and lag indicator.
-- **New photo arrives:** Immediately displays a compact **`New photo · + stacking…`** pill in the bottom-right corner, then hides it cleanly once stacked.
-- **Camera moves / match fails:** Immediately displays the new frame, auto-saves the previous stack to `saved_stacks/` (if ≥ `--save-min`), and resets Siril onto the latest photo.
+- **Camera stays still:** Reads each incoming `.nef` directly with LibRaw, applies optional master dark/flat calibration, aligns with translation and rotation, stacks in memory at full native sensor resolution by default (or 2×2 / 4×4 binned with `--bin`), and updates the lossless display with focus metrics and a lag indicator.
+- **Camera moves / match fails:** Immediately displays the new frame and starts a new stack on it (or holds the previous stack for `--max-misses` consecutive misses).
 
 ## Dependencies
 
-- **Arch / Omarchy Linux:** `gphoto2`, `siril` (with `libraw`), `qt6-base`, `cfitsio`, `libraw`, `libjpeg-turbo`, `gcc`, `make`, `python3` (`mpv` optional, only for Live View focusing)
+- **Arch / Omarchy Linux:** `gphoto2`, `qt6-base`, `cfitsio`, `libraw`, `opencv`, `gcc`, `make`, `python3` (`mpv` optional, only for Live View focusing)
 - **macOS (Homebrew):**
   ```bash
-  brew install gphoto2 qt cfitsio libraw jpeg-turbo pkg-config mpv
-  brew install --cask siril
+  brew install gphoto2 qt cfitsio libraw opencv pkg-config mpv
   ```
-  *(On macOS, `livestack` automatically finds `/Applications/Siril.app/Contents/MacOS/siril-cli`. Before running `gphoto2`, run `killall PTPCamera` if macOS grabs the camera over USB.)*
+  *(Before running `gphoto2` on macOS, run `killall PTPCamera` if macOS grabs the camera over USB.)*
 
 ## Build
 
 ```bash
 make
+```
+
+Run tests with:
+
+```bash
+make test
 ```
 
 ---
@@ -31,8 +35,6 @@ Set once on the camera body before starting:
 - **Long Exposure NR:** `Off` · **High ISO NR:** `Off`
 - **Exposure delay mode:** `2 s` (on Nikon: **Menu → Custom Settings `d` → Exposure delay mode**) — eliminates mirror-slap vibration while keeping the sensor cool between shots
 - **Cable:** Loop/clip the USB cable to a tripod leg for strain relief; if saving to an external SSD, plug the camera and SSD into separate laptop USB ports
-
-*(Note: The `gphoto2 --set-config` keys below are tested on Nikon D810. For Canon/Sony/Fuji bodies, run `gphoto2 --list-config` to check the exact config key names for shutter, ISO, aperture, and image quality.)*
 
 ---
 
@@ -55,45 +57,27 @@ gphoto2 --stdout --capture-movie | mpv \
 
 ## 2. Live-Stacking Stream Mode (Auto-Resetting Night Vision)
 
-### Native C++ preview for Nikon NEF
+### Terminal 1 — Start the folder watcher (`livestack-view` opens immediately)
 
-For a fast, in-memory preview, install OpenCV (4 or 5, including development headers and pkg-config metadata) alongside the build dependencies. The first run builds the C++ worker automatically. Start the watcher before starting camera downloads in Terminal 2.
+Full sensor resolution (default, `--bin 1`):
 
 ```bash
-./livestack --cpp --width 0 ~/Documents/astro/stream
+./livestack ~/Documents/astro/stream
 ```
 
-For full sensor resolution and 30 s exposures with matching calibration masters, use
+With matching calibration masters and full-resolution preview:
 
 ```bash
-./livestack --cpp --full-res --width 0 ~/Documents/astro/stream \
+./livestack --width 0 ~/Documents/astro/stream \
   --dark ~/Documents/astro/session1/masters/master_dark.fit \
   --flat ~/Documents/astro/session1/masters/master_flat.fit
 ```
 
-The worker reads each new RGGB NEF directly with LibRaw and applies the optional masters to the sensor samples. The default groups each 2×2 Bayer block into one RGB pixel. With `--full-res`, bilinear demosaicing keeps each measured sample at its original location and interpolates the two missing colors. This uses more memory and processing time.
-
-`--full-res` controls the stack. `--width` only limits the preview sent to the viewer. On the D810 the dimensions are
-
-| Mode | Stack and viewer with `--width 0` | Viewer with default width limit |
-| --- | --- | --- |
-| `--cpp` | 3690 × 2464 | 1845 × 1232 |
-| `--cpp --full-res` | 7380 × 4928 | 2460 × 1642 |
-
-Both modes locate stars on the same 2×2 green grid and align each frame to the first with translation and rotation. The viewer reports rotation, center shift, matched stars, residual RMS and estimated FWHM. Pixel measurements use the original sensor scale. Use `--shift-only` to disable rotation or `--existing` to include NEFs already in the folder.
-
-In `FWHM 3.22-frame 3.33-stack`, the first number is the median star width in the latest exposure. The second is measured on the accumulated green channel before display stretching and resizing. The star count refers to the latest exposure. A dash means no reliable measurement was available. With 2×2 binning, the stack width can differ from the frame width even on the first exposure.
-
-By default (`--max-misses 1`), a failed match immediately displays the latest frame and makes it frame 1 of a new stack. The next frame is aligned to that new reference. Higher values hold the previous stack on screen and skip unmatched frames until the specified number of consecutive misses is reached.
-
-The stack stays in memory and is discarded on reset or exit. `--no-view` writes only the current `live.ppm`. Use the default Siril mode for saved FITS stacks.
-
-Run `make test-native` to test both resolutions, Bayer interpolation, rotation, translation, missing stars, edge coverage and resets.
-
-### Terminal 1 — Start the folder watcher (`livestack-view` opens immediately)
+Bin 2×2 or 4×4 pixels together for faster stacking and lower memory usage:
 
 ```bash
-./livestack ~/Documents/astro/stream
+./livestack --bin 2 ~/Documents/astro/stream
+./livestack --bin 4 ~/Documents/astro/stream
 ```
 
 **Viewer shortcuts (also shown in the bottom-left corner):**
@@ -101,11 +85,32 @@ Run `make test-native` to test both resolutions, Bayer interpolation, rotation, 
 - `1` / `2` contrast · `3` / `4` brightness · `0` reset tone
 - `H` toggle HUD · `Q` / `Esc` quit
 
-Or streaming directly to an external SSD (Siril's heavy temp files stay in `/tmp`, capped at ~450 MB):
+Or streaming directly from an external SSD:
 ```bash
 ./livestack /run/media/$USER/<SSD_NAME>/astro/stream      # Linux
 ./livestack /Volumes/<SSD_NAME>/astro/stream              # macOS
 ```
+
+### How Resolution & Binning Work
+
+The C++ worker reads each new RGGB NEF directly with LibRaw and applies optional master dark/flat FITS calibration to the sensor samples:
+- **`--bin 1` (default, full resolution):** bilinear demosaicing keeps each measured sample at its original sensor location and interpolates the two missing channels.
+- **`--bin 2`:** groups each 2×2 Bayer block into one RGB pixel (4× fewer pixels).
+- **`--bin 4`:** averages 2×2 Bayer blocks (4×4 sensor pixels) into one RGB pixel (16× fewer pixels).
+
+`--bin` controls the stack resolution; `--width` only limits the preview sent to the viewer. On the Nikon D810 the dimensions are:
+
+| Mode | Stack and viewer with `--width 0` | Viewer with default `--width 2560` |
+| --- | --- | --- |
+| default (`--bin 1`) | 7380 × 4928 | 2460 × 1642 |
+| `--bin 2` | 3690 × 2464 | 1845 × 1232 |
+| `--bin 4` | 1845 × 1232 | 1845 × 1232 |
+
+All modes locate stars on the same 2×2 green grid and align each frame to the first with translation and rotation. The viewer reports rotation, center shift, matched stars, residual RMS, and estimated FWHM (all in original sensor pixels). Use `--shift-only` to disable rotation or `--existing` to include NEFs already in the folder.
+
+By default (`--max-misses 1`), a failed match immediately displays the latest frame and makes it frame 1 of a new stack. Higher values hold the previous stack on screen and skip unmatched frames until the specified number of consecutive misses is reached.
+
+The stack stays in memory and is discarded on reset or exit. `--no-view` writes only the current `live.ppm` in the watched folder.
 
 ### Terminal 2 — Capture into the watched folder
 
@@ -128,20 +133,19 @@ gphoto2 \
 ```
 
 - Using `%Y%m%d_%H%M%S` prevents overwrite prompts and ensures every frame is treated as new.
-- **Interval guide:** Full 36 MP Siril stacking takes ~7–8s/frame, so `--interval 10` keeps the HUD green (`OK`) with zero lag. On a static tripod, keep shutter short enough to avoid star trails (`1/2`s at 135mm); on an equatorial mount, use `15`–`30`s at `ISO 800` with `--interval` set to exposure + ~10s.
+- On a static tripod, keep shutter short enough to avoid star trails (`1/2`s at 135mm); on an equatorial mount, use `15`–`30`s at `ISO 800` with `--interval` set above your exposure + frame processing time (or pass `--bin 2` / `--bin 4` for faster cadence).
 
 ### `livestack` CLI Options (`./livestack --help`)
 
-- **Stacking** includes `--cpp`, `--full-res`, `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount) and `--32bits` (Siril only).
-- **Star detection:** `--sigma 3.5`, `--radius 5`, `--roundness 0.4`, `--relax`
-- **Reset & buffer:** `--max-misses 1`, `--max-frames 0`, `--save-min 3`, `--rolling 0`, `--existing`
-- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full res), `--no-osd`, `--no-view`
+- **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount)
+- **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
+- **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--linked`, `--width 2560` (`0`=full stack resolution), `--no-view`
 
 ---
 
-## 3. Target Mode (Capture Lights for Full Post-Processing in Siril)
+## 3. Target Mode (Capture Lights for Offline Post-Processing)
 
-Create Siril's standard 4-folder layout for a session:
+Create a standard 4-folder layout for a session:
 
 ```bash
 mkdir -p ~/Documents/astro/session1/{lights,darks,biases,flats}
@@ -242,11 +246,6 @@ gphoto2 \
   --interval 3 \
   --filename ~/Documents/astro/session1/flats/flat_%04n.%C
 ```
-
-### Stacking the target session in Siril
-
-1. Open **Siril** and run `cd ~/Documents/astro/session1` in the bottom command bar.
-2. Run **Scripts → `OSC_Preprocessing`** (calibrates with `darks`/`biases`/`flats`, debayers, aligns, sigma-clips, and saves `result.fit`).
 
 ## License
 

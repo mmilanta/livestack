@@ -1,6 +1,7 @@
 #pragma once
 
 #include "astro_render.hpp"
+#include <stdexcept>
 
 // Fill only missing channels, reading exclusively from measured RGGB sites.
 // Reflect at the boundaries to keep the Bayer phase of each neighbour.
@@ -28,18 +29,60 @@ inline void interpolate_rggb(ImageData &img) {
     }
 }
 
-// Both modes detect stars on the same pair-averaged green grid. In full
-// resolution mode keep each calibrated sensor sample at its own RGB site.
+// All binning modes detect stars on the same pair-averaged 2x2 green grid.
+// bin=1 keeps each calibrated sensor sample at its own RGB site and demosaics;
+// bin=2 groups each 2x2 Bayer block into one RGB pixel;
+// bin=4 averages 2x2 Bayer blocks (4x4 sensor pixels) into one RGB pixel.
 template<class Sample>
-const float *prepare_rggb(ImageData &img, int W, int H, bool full_res,
+const float *prepare_rggb(ImageData &img, int W, int H, int bin,
                           std::vector<float> &focus_green, const Sample &sample) {
+    if (bin != 1 && bin != 2 && bin != 4)
+        throw std::invalid_argument("Unsupported bin factor (expected 1, 2, or 4)");
     const int w = W/2, h = H/2;
-    img.w = full_res ? W : w;
-    img.h = full_res ? H : h;
+    img.w = W/bin;
+    img.h = H/bin;
     img.c = 3;
     for (auto &p : img.planes) p.resize(size_t(img.w)*img.h);
-    if (full_res) focus_green.resize(size_t(w)*h);
-    auto &green = full_res ? focus_green : img.planes[1];
+    if (bin != 2) focus_green.resize(size_t(w)*h);
+    auto &green = (bin == 2) ? img.planes[1] : focus_green;
+    if (bin == 4) {
+        const int bw = img.w, bh = img.h;
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                float r = 0, g = 0, b = 0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    int by = 2*y + dy;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        int bx = 2*x + dx;
+                        float rv = sample(2*bx, 2*by);
+                        float gv = .5f*(sample(2*bx+1, 2*by) + sample(2*bx, 2*by+1));
+                        float bv = sample(2*bx+1, 2*by+1);
+                        green[size_t(by)*w + bx] = gv;
+                        r += rv;
+                        g += gv;
+                        b += bv;
+                    }
+                }
+                size_t k = size_t(y)*bw + x;
+                img.planes[0][k] = .25f*r;
+                img.planes[1][k] = .25f*g;
+                img.planes[2][k] = .25f*b;
+            }
+        }
+        if (w & 1) {
+            for (int by = 0; by < h; ++by) {
+                int bx = w - 1;
+                green[size_t(by)*w + bx] = .5f*(sample(2*bx+1, 2*by) + sample(2*bx, 2*by+1));
+            }
+        }
+        if (h & 1) {
+            int by = h - 1;
+            for (int bx = 0; bx < w; ++bx)
+                green[size_t(by)*w + bx] = .5f*(sample(2*bx+1, 2*by) + sample(2*bx, 2*by+1));
+        }
+        return green.data();
+    }
     #pragma omp parallel for schedule(static)
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
@@ -47,7 +90,7 @@ const float *prepare_rggb(ImageData &img, int W, int H, bool full_res,
             float r = sample(2*x,2*y), g1 = sample(2*x+1,2*y);
             float g2 = sample(2*x,2*y+1), b = sample(2*x+1,2*y+1);
             green[i] = .5f*(g1+g2);
-            if (full_res) {
+            if (bin == 1) {
                 int j = 2*y*W+2*x;
                 img.planes[0][j] = r;
                 img.planes[1][j+1] = g1;
@@ -59,6 +102,6 @@ const float *prepare_rggb(ImageData &img, int W, int H, bool full_res,
             }
         }
     }
-    if (full_res) interpolate_rggb(img);
+    if (bin == 1) interpolate_rggb(img);
     return green.data();
 }
