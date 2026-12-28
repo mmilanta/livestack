@@ -81,6 +81,7 @@ Bin 2×2 or 4×4 pixels together for faster stacking and lower memory usage:
 ```
 
 **Viewer shortcuts (also shown in the bottom-left corner):**
+- `T` / `/` pick target deep sky object (plate-solved push-to arrow & `X` reticle)
 - `Scroll` / `+` / `-` zoom · `Drag` pan · `Space` / double-click fit · `R` reset stack · `S` cycle stretch (`MTF` / `Asinh` / `Log` / `Linear`) · `F` toggle quality filter
 - `1` / `2` contrast · `3` / `4` brightness · `0` reset tone & stretch
 - `H` toggle HUD · `Q` / `Esc` quit
@@ -140,6 +141,21 @@ gphoto2 \
 - **Stacking:** `--bin {1,2,4}` (default `1`), `--dark <file.fit>`, `--flat <file.fit>`, `--shift-only` (EQ mount), `--quality-filter` (reject soft/cloudy frames, toggle with `F`)
 - **Reset & file handling:** `--max-misses 1`, `--max-frames 0`, `--rolling 0`, `--existing`
 - **Stretch & viewer:** `--stretch 0.20`, `--clip -2.8`, `--stretch-mode mtf|asinh|log|linear`, `--no-view`
+- **Deep sky finder (plate solving):** `--target <DSO>` (e.g. `M31`, `NGC7000`, `"Orion Nebula"`), `--focal <mm>`, `--fov <deg>`, `--sensor-width <mm>` (default `35.9`), `--catalog-dir <dir>`, `--no-solve`
+
+### Deep Sky Finder (Plate-Solved Push-To)
+
+`livestack` includes an offline C++17 Tetra3-style 4-star geometric plate solver (`data/stars.db`, covering ~6°–60° FOV / 35–300mm lenses using HYG v4.4 stars) and an OpenNGC deep sky catalog (`data/dso.tsv`, 12,165 Messier/NGC/IC objects).
+
+```bash
+./livestack ~/Documents/astro/stream --target M31
+./livestack ~/Documents/astro/stream --target "Orion Nebula" --focal 135
+```
+
+- Press **`T`** (or **`/`**) at any time in the viewer to search and lock onto any Messier, NGC, IC, or named DSO (or press `Del` in the picker to clear the target).
+- **Outside FOV:** displays an edge-pinned directional arrow pointing along the shortest great circle toward the object with remaining angular distance (in degrees and FOV multiples).
+- **Inside FOV:** draws an **`X`** reticle anchored directly on the object's coordinates (tracks zoom and pan).
+- Works completely offline with no GPS, compass, or clock needed; solves frame 1 and each new pointing after a camera move (`RESET`) and reuses the stack's alignment on subsequent frames.
 
 ---
 

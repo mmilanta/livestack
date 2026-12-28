@@ -1,8 +1,11 @@
 #include "native_stack.hpp"
 #include "bayer.hpp"
 #include "dir_watcher.hpp"
+#include "dso_catalog.hpp"
 #include "focus.hpp"
 #include "nef_decode.hpp"
+#include "plate_solver.hpp"
+#include "star_db.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -283,12 +286,220 @@ static void check_dir_watcher() {
     std::cout << "DirWatcher inotify wakeup latency: " << wake_ms << " ms\n";
 }
 
+static void check_dso_and_plate_solver() {
+    astro::DsoCatalog cat;
+    std::string err;
+    assert(cat.load("data/dso.tsv", &err));
+    assert(cat.size() > 10000);
+
+    const auto *m31 = cat.find_best("M31");
+    assert(m31 && m31->messier == "M31" && m31->id == "NGC224");
+    assert(cat.find_best("m 031") == m31);
+    assert(cat.find_best("NGC 0224") == m31);
+    assert(cat.find_best("andromeda galaxy") == m31);
+
+    const auto *m42 = cat.find_best("Orion Nebula");
+    assert(m42 && m42->messier == "M42");
+    const auto *m45 = cat.find_best("Pleiades");
+    assert(m45 && m45->messier == "M45");
+    const auto *hh = cat.find_best("Horsehead");
+    assert(hh && hh->id == "B33");
+    assert(!cat.search("").empty());
+    assert(cat.search("zzzz_nonexistent_object_xyz").empty());
+
+    astro::StarDatabase db;
+    assert(db.load("data/stars.db", &err));
+    assert(db.loaded() && db.header().num_stars > 50000 && db.header().num_patterns > 100000);
+
+    const int W = 3690, H = 2464;
+    const double cx = (W - 1) * 0.5, cy = (H - 1) * 0.5;
+    auto make_attitude = [](double ra_deg, double dec_deg, double roll_deg) {
+        double ra = ra_deg * M_PI / 180.0;
+        double dec = dec_deg * M_PI / 180.0;
+        double roll = roll_deg * M_PI / 180.0;
+        cv::Vec3d b(std::cos(dec) * std::cos(ra), std::cos(dec) * std::sin(ra), std::sin(dec));
+        cv::Vec3d n(-std::sin(dec) * std::cos(ra), -std::sin(dec) * std::sin(ra), std::cos(dec));
+        cv::Vec3d e(-std::sin(ra), std::cos(ra), 0.0);
+        double cr = std::cos(roll), sr = std::sin(roll);
+        cv::Vec3d x_cam = (-e) * cr + (-n) * sr; // roll=0 => West is +x (right)
+        cv::Vec3d y_cam = -(-e) * sr + (-n) * cr; // roll=0 => South is +y (down), North is -y (up)
+        return cv::Matx33d(
+            x_cam[0], x_cam[1], x_cam[2],
+            y_cam[0], y_cam[1], y_cam[2],
+            b[0],     b[1],     b[2]);
+    };
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<double> pnoise(0.0, 0.5);
+    std::normal_distribution<double> mnoise(0.0, 0.3);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    auto synth_frame = [&](const cv::Matx33d &R, double focal_mm, double k1) {
+        double fov_w = 2.0 * std::atan(35.9 / (2.0 * focal_mm)) * 180.0 / M_PI;
+        double f_px = 0.5 * W / std::tan(0.5 * fov_w * M_PI / 180.0);
+        cv::Vec3d bore(R(2, 0), R(2, 1), R(2, 2));
+        std::vector<uint32_t> cone;
+        db.query_cone(bore[0], bore[1], bore[2],
+                      std::atan(0.55 * std::hypot(W, H) / f_px), 350, cone);
+        struct Det { double mag; cv::Point2d p; };
+        std::vector<Det> dets;
+        for (uint32_t idx : cone) {
+            const auto &s = db.stars()[idx];
+            cv::Vec3d v = R * cv::Vec3d(s.x, s.y, s.z);
+            if (v[2] <= 0.1) continue;
+            double xn = v[0] / v[2], yn = v[1] / v[2];
+            double dist = 1.0 + k1 * (xn * xn + yn * yn);
+            double px = cx + f_px * dist * xn + pnoise(rng);
+            double py = cy + f_px * dist * yn + pnoise(rng);
+            if (px < 10 || px > W - 10 || py < 10 || py > H - 10) continue;
+            if (u01(rng) < 0.10) continue;
+            dets.push_back({s.mag + mnoise(rng), {px, py}});
+        }
+        for (int s = 0; s < 6; ++s)
+            dets.push_back({5.0 + u01(rng) * 3.5, {u01(rng) * W, u01(rng) * H}});
+        std::sort(dets.begin(), dets.end(), [](const Det &a, const Det &b) { return a.mag < b.mag; });
+        if (dets.size() > 200) dets.resize(200);
+        Stars out;
+        for (auto &d : dets) out.push_back(d.p);
+        return std::make_pair(out, f_px);
+    };
+
+    // 1. Point 2.5 deg East and 1.2 deg South of M31 with 37 deg camera roll at 135mm (M31 is IN FOV).
+    {
+        auto R = make_attitude(m31->ra_deg + 2.5, m31->dec_deg - 1.2, 37.0);
+        auto [stars, f_px] = synth_frame(R, 135.0, 0.004);
+        astro::SolveOptions opt;
+        auto sol = astro::solve_plate(db, stars, W, H, opt); // blind solve!
+        assert(sol.valid);
+        assert(sol.matched_stars >= 20);
+        assert(std::abs(sol.fov_w_deg - 15.15) < 0.15);
+
+        auto proj = sol.project_sky(m31->ra_deg, m31->dec_deg);
+        assert(proj.valid && proj.in_fov);
+        cv::Vec3d v_true = R * astro::PlateSolution::radec_to_vec(m31->ra_deg, m31->dec_deg);
+        double true_px = cx + f_px * (v_true[0] / v_true[2]);
+        double true_py = cy + f_px * (v_true[1] / v_true[2]);
+        assert(std::hypot(proj.px - true_px, proj.py - true_py) < 4.0);
+    }
+
+    // 2. Point 18 deg East of M31 upright (roll=0) at 50mm: M31 is West => arrow must point RIGHT (+x).
+    {
+        auto R = make_attitude(m31->ra_deg + 25.0, m31->dec_deg, 0.0);
+        auto [stars, f_px] = synth_frame(R, 135.0, -0.01);
+        astro::SolveOptions opt;
+        opt.fov_hint_deg = 15.1;
+        auto sol = astro::solve_plate(db, stars, W, H, opt);
+        assert(sol.valid);
+        auto proj = sol.project_sky(m31->ra_deg, m31->dec_deg);
+        assert(proj.valid && !proj.in_fov);
+        assert(proj.dir_x > 0.90);
+        assert(proj.sep_deg > 16.0 && proj.sep_deg < 22.0);
+    }
+
+    // 3. Point 20 deg South of M42 upright (roll=0) at 50mm: M42 is North => arrow must point UP (-y).
+    {
+        auto R = make_attitude(m42->ra_deg, m42->dec_deg - 25.0, 0.0);
+        auto [stars, f_px] = synth_frame(R, 50.0, -0.015);
+        astro::SolveOptions opt;
+        auto sol = astro::solve_plate(db, stars, W, H, opt); // blind wide-angle solve!
+        assert(sol.valid);
+        auto proj = sol.project_sky(m42->ra_deg, m42->dec_deg);
+        assert(proj.valid && !proj.in_fov);
+        assert(proj.dir_y < -0.98 && std::abs(proj.dir_x) < 0.08);
+        assert(std::abs(proj.sep_deg - 25.0) < 0.2);
+
+        // Opposite-hemisphere target (>90 deg away) still produces a valid unit arrow vector.
+        auto far_proj = sol.project_sky(std::fmod(m42->ra_deg + 140.0, 360.0), 40.0);
+        assert(far_proj.valid && !far_proj.in_fov);
+        assert(far_proj.sep_deg > 100.0);
+        assert(std::abs(std::hypot(far_proj.dir_x, far_proj.dir_y) - 1.0) < 1e-6);
+    }
+
+    // 4. Random non-sky star field must NOT false-solve.
+    {
+        Stars bogus;
+        for (int i = 0; i < 80; ++i)
+            bogus.emplace_back(u01(rng) * W, u01(rng) * H);
+        astro::SolveOptions opt;
+        opt.timeout_ms = 120.0;
+        auto sol = astro::solve_plate(db, bogus, W, H, opt);
+        assert(!sol.valid);
+    }
+
+    // 5. Detection-grid to display-grid coordinate conversion matches native_stack.hpp.
+    auto p_b2 = astro::PlateSolution::det_to_display(100.0, 200.0, 2);
+    assert(std::abs(p_b2.x - 100.0) < 1e-9 && std::abs(p_b2.y - 200.0) < 1e-9);
+    auto p_b1 = astro::PlateSolution::det_to_display(100.0, 200.0, 1);
+    assert(std::abs(p_b1.x - 200.5) < 1e-9 && std::abs(p_b1.y - 400.5) < 1e-9);
+    auto p_b4 = astro::PlateSolution::det_to_display(100.0, 200.0, 4);
+    assert(std::abs(p_b4.x - 49.75) < 1e-9 && std::abs(p_b4.y - 99.75) < 1e-9);
+
+    // 6. Saturated bright stars + vignetting: measure_focus drops flat-topped clipped
+    //    bright stars, while extract_plate_stars recovers them in true brightness order.
+    {
+        const int gw = 1200, gh = 800;
+        const double gcx = (gw - 1) * 0.5, gcy = (gh - 1) * 0.5;
+        auto R = make_attitude(m31->ra_deg + 1.5, m31->dec_deg - 1.0, 22.0);
+        double fov_w = 15.15;
+        double f_px = 0.5 * gw / std::tan(0.5 * fov_w * M_PI / 180.0);
+
+        std::vector<float> green(size_t(gw) * gh, 0.f);
+        std::normal_distribution<float> gnoise(0.f, 0.002f);
+        // Strong radial vignetting (2x brighter in center than corners)
+        for (int y = 0; y < gh; ++y) {
+            for (int x = 0; x < gw; ++x) {
+                double dx = (x - gcx) / gcx, dy = (y - gcy) / gcy;
+                double r2 = dx * dx + dy * dy;
+                float bg = float(0.055 * (1.0 - 0.35 * std::min(1.0, r2 * 0.5)));
+                green[size_t(y) * gw + x] = std::max(0.f, bg + gnoise(rng));
+            }
+        }
+        cv::Vec3d bore(R(2, 0), R(2, 1), R(2, 2));
+        std::vector<uint32_t> cone;
+        db.query_cone(bore[0], bore[1], bore[2],
+                      std::atan(0.55 * std::hypot(gw, gh) / f_px), 300, cone);
+        for (uint32_t idx : cone) {
+            const auto &s = db.stars()[idx];
+            cv::Vec3d v = R * cv::Vec3d(s.x, s.y, s.z);
+            if (v[2] <= 0.1) continue;
+            double px = gcx + f_px * (v[0] / v[2]);
+            double py = gcy + f_px * (v[1] / v[2]);
+            if (px < 12 || px >= gw - 12 || py < 12 || py >= gh - 12) continue;
+            // Bright stars (mag < 6.8) saturate heavily with flat clipped cores!
+            double peak = 0.8 * std::pow(10.0, -0.4 * (s.mag - 6.8));
+            double sigma = 1.6 + std::max(0.0, (7.0 - double(s.mag)) * 0.35);
+            int rad = std::min(18, int(std::ceil(sigma * 3.5)));
+            for (int dy = -rad; dy <= rad; ++dy) {
+                int y = int(std::lround(py)) + dy;
+                if (y < 0 || y >= gh) continue;
+                for (int dx = -rad; dx <= rad; ++dx) {
+                    int x = int(std::lround(px)) + dx;
+                    if (x < 0 || x >= gw) continue;
+                    double d2 = (x - px) * (x - px) + (y - py) * (y - py);
+                    float add = float(peak * std::exp(-d2 / (2.0 * sigma * sigma)));
+                    float &pix = green[size_t(y) * gw + x];
+                    pix = std::min(0.25f, pix + add); // hard saturation ceiling at 0.25!
+                }
+            }
+        }
+        Stars plate_stars = extract_plate_stars(green.data(), gw, gh, 200);
+        assert(plate_stars.size() >= 30);
+        astro::SolveOptions opt;
+        auto sol = astro::solve_plate(db, plate_stars, gw, gh, opt); // blind solve!
+        assert(sol.valid);
+        assert(sol.matched_stars >= 20);
+        auto proj = sol.project_sky(m31->ra_deg, m31->dec_deg);
+        assert(proj.valid && proj.in_fov);
+    }
+}
+
 int main() {
     check_bayer();
     check_stack_focus();
     check_stretch_stride();
     check_nikon_lossless();
     check_dir_watcher();
+    check_dso_and_plate_solver();
     auto ref = field(1);
     cv::Point2d center(255.5, 255.5);
     for (double degrees : {0., .005, -1.5, 6., 90., -152.}) {
@@ -393,5 +604,5 @@ int main() {
         assert(qstack.count == 1 && qstack.exposure == 10);
     }
 
-    std::cout << "Native Bayer, bin 1/2/4, focus, rotation, interpolation, coverage, quality filter and reset tests passed\n";
+    std::cout << "Native Bayer, bin 1/2/4, focus, rotation, interpolation, coverage, quality filter, plate solver, DSO catalog and reset tests passed\n";
 }

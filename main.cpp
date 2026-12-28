@@ -1,8 +1,11 @@
 #include "bayer.hpp"
 #include "dir_watcher.hpp"
+#include "dso_catalog.hpp"
 #include "focus.hpp"
 #include "native_stack.hpp"
 #include "nef_decode.hpp"
+#include "plate_solver.hpp"
+#include "star_db.hpp"
 #include "viewer.hpp"
 
 #include <QApplication>
@@ -23,6 +26,8 @@
 #include <ctime>
 #include <filesystem>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -40,6 +45,7 @@ static void on_signal(int) {
 
 struct Config {
     fs::path watch_dir;
+    fs::path single_file;
     fs::path dark;
     fs::path flat;
     int bin = 1;
@@ -53,6 +59,12 @@ struct Config {
     float clip = -2.8f;
     StretchMode stretch_mode = StretchMode::MTF;
     bool no_view = false;
+    std::string target;
+    double focal_mm = 0.0;
+    double fov_deg = 0.0;
+    double sensor_width_mm = 35.9;
+    fs::path catalog_dir;
+    bool no_solve = false;
 };
 
 static fs::path expand_user(const std::string &raw) {
@@ -70,12 +82,15 @@ R"(usage: livestack [-h] [--bin {1,2,4}] [--dark DARK] [--flat FLAT]
                  [--max-frames MAX_FRAMES] [--rolling ROLLING] [--existing]
                  [--stretch TARGET] [--clip SIGMAS]
                  [--stretch-mode {mtf,asinh,log,linear}] [--no-view]
+                 [--target DSO] [--focal MM] [--fov DEG]
+                 [--sensor-width MM] [--catalog-dir DIR] [--no-solve]
                  [dir]
 
 Watch a folder and live-stack incoming RGGB NEF images in C++ with Qt.
 
 positional arguments:
-  dir                   Folder to watch for incoming .nef images
+  dir                   Folder to watch for incoming .nef images, or a single
+                        existing .nef file to view and plate-solve
                         (default: ~/Documents/astro/stream)
 
 options:
@@ -103,6 +118,15 @@ Stretch & viewer:
   --clip SIGMAS         Shadow clip in sigmas (default: -2.8)
   --stretch-mode MODE   Stretch curve: mtf, asinh, log, or linear (default: mtf)
   --no-view             Headless mode; do not open UI window, write live.ppm
+
+Deep sky finder (plate solving):
+  --target DSO          Target DSO to locate (e.g. M31, NGC7000, "Orion Nebula")
+                        (can also pick live with T in viewer)
+  --focal MM            Lens focal length hint in mm (optional; reads EXIF)
+  --fov DEG             Horizontal FOV hint in degrees (overrides --focal/EXIF)
+  --sensor-width MM     Sensor width in mm for --focal/EXIF (default: 35.9)
+  --catalog-dir DIR     Directory containing stars.db and dso.tsv (default: data/)
+  --no-solve            Disable plate solving
 )";
 }
 
@@ -212,6 +236,35 @@ static bool parse_args(int argc, char **argv, Config &cfg) {
             }
         } else if (arg == "--no-view") {
             cfg.no_view = true;
+        } else if (name == "--target") {
+            if (!require_value(i, arg, val)) return false;
+            cfg.target = val;
+        } else if (name == "--focal") {
+            float v = 0.f;
+            if (!require_value(i, arg, val) || !parse_float(val, v) || v <= 0.f) {
+                std::cerr << "livestack: error: --focal must be > 0\n";
+                return false;
+            }
+            cfg.focal_mm = double(v);
+        } else if (name == "--fov") {
+            float v = 0.f;
+            if (!require_value(i, arg, val) || !parse_float(val, v) || v <= 0.5f || v >= 150.f) {
+                std::cerr << "livestack: error: --fov must be between 0.5 and 150 degrees\n";
+                return false;
+            }
+            cfg.fov_deg = double(v);
+        } else if (name == "--sensor-width") {
+            float v = 0.f;
+            if (!require_value(i, arg, val) || !parse_float(val, v) || v <= 1.f || v >= 200.f) {
+                std::cerr << "livestack: error: --sensor-width must be between 1 and 200 mm\n";
+                return false;
+            }
+            cfg.sensor_width_mm = double(v);
+        } else if (name == "--catalog-dir") {
+            if (!require_value(i, arg, val)) return false;
+            cfg.catalog_dir = expand_user(val);
+        } else if (arg == "--no-solve") {
+            cfg.no_solve = true;
         } else if (!arg.empty() && arg[0] == '-') {
             std::cerr << "livestack: error: unrecognized option '" << arg << "'\n";
             return false;
@@ -249,7 +302,9 @@ struct Calibration {
         }
     }
 
-    FocusStats decode(const fs::path &path, ImageData &img, double &seconds, int bin) {
+    FocusStats decode(const fs::path &path, ImageData &img, double &seconds,
+                      int bin, double sensor_width_mm, double &exif_fov_w_deg,
+                      bool want_plate_stars = false) {
         NefRaw raw;
         int rc = raw.open_file(path.c_str());
         if (rc) throw std::runtime_error(libraw_strerror(rc));
@@ -274,6 +329,15 @@ struct Calibration {
                 throw std::runtime_error("Master dimensions differ from NEF");
         pixels += size_t(sz.top_margin) * pitch + sz.left_margin;
         seconds = raw.imgdata.other.shutter;
+
+        exif_fov_w_deg = 0.0;
+        const double fl35 = double(raw.imgdata.lens.FocalLengthIn35mmFormat);
+        const double fl = double(raw.imgdata.other.focal_len);
+        if (fl35 > 5.0 && fl35 < 5000.0) {
+            exif_fov_w_deg = 2.0 * std::atan(36.0 / (2.0 * fl35)) * (180.0 / M_PI);
+        } else if (fl > 5.0 && fl < 5000.0 && sensor_width_mm > 1.0) {
+            exif_fov_w_deg = 2.0 * std::atan(sensor_width_mm / (2.0 * fl)) * (180.0 / M_PI);
+        }
         const float black = color.black;
         const float limit = color.linear_max[1] > 0 ? color.linear_max[1] : color.maximum;
         auto sample = [&](int x, int y) {
@@ -283,10 +347,13 @@ struct Calibration {
             return (pixels[size_t(y) * pitch + x] - offset) * gain / 65535.f;
         };
         const float *green = prepare_rggb(img, W, H, bin, focus_green, sample);
-        return measure_focus(green, W / 2, H / 2, [&](int x, int y, bool &clipped) {
+        FocusStats stats = measure_focus(green, W / 2, H / 2, [&](int x, int y, bool &clipped) {
             clipped |= limit > 0 && pixels[size_t(y) * pitch + x] >= .98f * limit;
             return sample(x, y);
         });
+        if (want_plate_stars)
+            stats.plate_stars = extract_plate_stars(green, W / 2, H / 2, 200);
+        return stats;
     }
 };
 
@@ -309,20 +376,74 @@ static std::string format_focus(int stars, double frame_fwhm, double stack_width
     return buf;
 }
 
-static std::string format_motion(double exposure, double dx, double dy,
-                                 double angle, int matches, double rms) {
-    char buf[256];
+static std::string format_motion(double exposure, int matches, double rms) {
+    char buf[160];
     if (matches > 0) {
         std::snprintf(buf, sizeof(buf),
-                      "%.1fs exp · rot %+.4f° · shift (%+.1f, %+.1f) px · %d matches · RMS %.2f px",
-                      exposure, angle, dx, dy, matches, rms);
+                      "%.1fs exp · %d matches · RMS %.2f px",
+                      exposure, matches, rms);
     } else {
         std::snprintf(buf, sizeof(buf), "%.1fs exp", exposure);
     }
     return buf;
 }
 
+static std::string format_sky_radec(double ra_deg, double dec_deg) {
+    double ra_h = std::fmod(ra_deg / 15.0 + 24.0, 24.0);
+    int rh = int(ra_h);
+    double rm = (ra_h - rh) * 60.0;
+    char sign = (dec_deg < 0.0) ? '-' : '+';
+    double ad = std::abs(dec_deg);
+    int dd = int(ad);
+    int dm = int(std::lround((ad - dd) * 60.0));
+    if (dm == 60) { ++dd; dm = 0; }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%02dh%04.1fm %c%02d°%02d'", rh, rm, sign, dd, dm);
+    return buf;
+}
+
+static fs::path find_catalog_dir(const Config &cfg, const char *argv0) {
+    if (!cfg.catalog_dir.empty()) return fs::weakly_canonical(cfg.catalog_dir);
+    std::vector<fs::path> candidates;
+    std::error_code ec;
+    if (argv0 && *argv0) {
+        fs::path exe = fs::weakly_canonical(fs::path(argv0), ec);
+        if (!ec && exe.has_parent_path()) {
+            candidates.push_back(exe.parent_path() / "data");
+            if (exe.parent_path().has_parent_path())
+                candidates.push_back(exe.parent_path().parent_path() / "share" / "livestack");
+        }
+    }
+    candidates.push_back(fs::current_path() / "data");
+    for (const auto &dir : candidates) {
+        if (fs::exists(dir / "stars.db", ec) || fs::exists(dir / "dso.tsv", ec))
+            return dir;
+    }
+    return fs::current_path() / "data";
+}
+
+struct SharedTarget {
+    std::mutex mtx;
+    bool has_target = false;
+    astro::DsoObject obj;
+
+    void set(const astro::DsoObject *o) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (o) { has_target = true; obj = *o; }
+        else { has_target = false; obj = {}; }
+    }
+
+    bool get(astro::DsoObject &out) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (!has_target) return false;
+        out = obj;
+        return true;
+    }
+};
+
 static void run_worker(const Config &cfg, Calibration &calibration,
+                       const astro::StarDatabase &star_db,
+                       SharedTarget &shared_target,
                        LiveStackWindow *win, std::atomic<bool> &reset_requested,
                        std::atomic<int> &desired_stretch,
                        std::atomic<bool> &desired_filter) {
@@ -330,21 +451,37 @@ static void run_worker(const Config &cfg, Calibration &calibration,
     StretchMode mode = static_cast<StretchMode>(desired_stretch.load());
     bool filter_on = desired_filter.load();
 
-    DirWatcher watcher(cfg.watch_dir, cfg.existing);
-    if (!cfg.existing && watcher.skipped_initial() > 0) {
-        std::cout << "Skipping " << watcher.skipped_initial()
-                  << " existing files (pass --existing to stack them)." << std::endl;
+    std::unique_ptr<DirWatcher> watcher;
+    bool single_file_pending = !cfg.single_file.empty();
+    if (!single_file_pending) {
+        watcher = std::make_unique<DirWatcher>(cfg.watch_dir, cfg.existing);
+        if (!cfg.existing && watcher->skipped_initial() > 0) {
+            std::cout << "Skipping " << watcher->skipped_initial()
+                      << " existing files (pass --existing to stack them)." << std::endl;
+        }
     }
 
     LiveStack stack;
     ImageData image;
+    astro::PlateSolution stack_solution;
+    bool stack_solve_tried = false;
+    double last_solved_fov_w = 0.0;
     bool has_last_mtime = false;
     fs::file_time_type last_frame_mtime{};
     bool has_cadence = false;
     double cadence_s = 0.0;
     int total_dropped = 0;
 
-    auto count_queued = [&]() -> int { return watcher.count_queued(); };
+    auto compute_fov_hint = [&](double exif_fov_w) -> double {
+        if (cfg.fov_deg > 0.0) return cfg.fov_deg;
+        if (cfg.focal_mm > 0.0)
+            return 2.0 * std::atan(cfg.sensor_width_mm / (2.0 * cfg.focal_mm)) * (180.0 / M_PI);
+        if (exif_fov_w > 0.0) return exif_fov_w;
+        if (last_solved_fov_w > 0.0) return last_solved_fov_w;
+        return 0.0;
+    };
+
+    auto count_queued = [&]() -> int { return watcher ? watcher->count_queued() : (single_file_pending ? 1 : 0); };
 
     auto timing_status = [&](double proc_s, int dropped_now, bool &is_slow, int &queued_now) {
         queued_now = count_queued();
@@ -379,6 +516,8 @@ static void run_worker(const Config &cfg, Calibration &calibration,
     auto perform_manual_reset = [&]() {
         int prev = stack.count;
         stack = LiveStack{};
+        stack_solution = {};
+        stack_solve_tried = false;
         total_dropped = 0;
         int q = count_queued();
         if (win) {
@@ -415,9 +554,13 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                   << (filter_on ? "ON" : "OFF") << std::endl;
     };
 
-    std::cout << "Ready. Take pictures into the folder ("
-              << (win ? "[R]eset stack, [S]tretch, [F]ilter, [0] Reset, " : "")
-              << "Ctrl+C to quit)." << std::endl;
+    if (!cfg.single_file.empty()) {
+        std::cout << "Loading " << cfg.single_file.string() << "..." << std::endl;
+    } else {
+        std::cout << "Ready. Take pictures into the folder ("
+                  << (win ? "[T]arget, [R]eset stack, [S]tretch, [F]ilter, [0] Reset, " : "")
+                  << "Ctrl+C to quit)." << std::endl;
+    }
 
     while (g_running) {
         if (reset_requested.exchange(false))
@@ -427,8 +570,20 @@ static void run_worker(const Config &cfg, Calibration &calibration,
 
         InputEntry latest;
         int dropped_now = 0;
-        if (!watcher.next(latest, dropped_now, 50, g_running))
-            continue;
+        if (!cfg.single_file.empty()) {
+            if (!single_file_pending) {
+                if (cfg.no_view) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+            single_file_pending = false;
+            std::error_code tec;
+            latest = {fs::last_write_time(cfg.single_file, tec), cfg.single_file,
+                      cfg.single_file.filename().string()};
+        } else {
+            if (!watcher->next(latest, dropped_now, 50, g_running))
+                continue;
+        }
         total_dropped += dropped_now;
 
         if (win) {
@@ -456,13 +611,19 @@ static void run_worker(const Config &cfg, Calibration &calibration,
         const auto t0 = SteadyClock::now();
         const std::string now = now_hms();
 
-        if (cfg.max_frames > 0 && stack.count >= cfg.max_frames)
+        if (cfg.max_frames > 0 && stack.count >= cfg.max_frames) {
             stack = LiveStack{};
+            stack_solution = {};
+            stack_solve_tried = false;
+        }
 
         double seconds = 0;
+        double exif_fov_w = 0;
+        const bool need_plate_stars = !cfg.no_solve && star_db.loaded();
         FocusStats focus;
         try {
-            focus = calibration.decode(latest.path, image, seconds, cfg.bin);
+            focus = calibration.decode(latest.path, image, seconds, cfg.bin,
+                                       cfg.sensor_width_mm, exif_fov_w, need_plate_stars);
         } catch (const std::runtime_error &error) {
             std::cerr << latest.path.string() << ": " << error.what() << std::endl;
             if (win) {
@@ -499,8 +660,41 @@ static void run_worker(const Config &cfg, Calibration &calibration,
         }
 
         double stack_width = 0;
+        bool solved_newly = false;
+        bool solve_failed_now = false;
+        double used_fov_hint = 0.0;
+        size_t used_plate_stars = 0;
         QImage qimg;
         if (state != "SKIPPED" && state != "REJECTED") {
+            if (state == "RESET" || stack.count == 1) {
+                stack_solution = {};
+                stack_solve_tried = false;
+            }
+            if (!cfg.no_solve && star_db.loaded() && !stack_solution.valid) {
+                const int det_w = image.w * cfg.bin / 2;
+                const int det_h = image.h * cfg.bin / 2;
+                Stars solve_stars = !focus.plate_stars.empty() ? focus.plate_stars : focus.centroids;
+                used_plate_stars = solve_stars.size();
+                if (stack.count > 1 && a.matches > 0) {
+                    // Map current frame's centroids back into Frame 1's reference coordinate system.
+                    for (auto &pt : solve_stars) {
+                        cv::Point2d d = pt - a.t;
+                        pt = {a.c * d.x + a.s * d.y, -a.s * d.x + a.c * d.y};
+                    }
+                }
+                astro::SolveOptions sopt;
+                sopt.fov_hint_deg = compute_fov_hint(exif_fov_w);
+                used_fov_hint = sopt.fov_hint_deg;
+                stack_solve_tried = true;
+                stack_solution = astro::solve_plate(star_db, solve_stars, det_w, det_h, sopt);
+                if (stack_solution.valid) {
+                    last_solved_fov_w = stack_solution.fov_w_deg;
+                    solved_newly = true;
+                } else {
+                    solve_failed_now = true;
+                }
+            }
+
             stack_width = (cfg.bin == 1 && stack.count == 1)
                 ? focus.fwhm
                 : stack_fwhm(stack.mean, cfg.bin, calibration.focus_green);
@@ -521,15 +715,11 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             }
         }
 
-        cv::Point2d center((image.w * cfg.bin / 2 - 1) * .5, (image.h * cfg.bin / 2 - 1) * .5);
-        auto shift = (a.map(center) - center) * 2;
-        double angle = std::atan2(a.s, a.c) * 180.0 / CV_PI;
-
         double proc_s = std::chrono::duration<double>(SteadyClock::now() - t0).count();
         bool slow = false;
         int queued = 0;
         std::string sub = timing_status(proc_s, dropped_now, slow, queued);
-        std::string motion = format_motion(stack.exposure, shift.x, shift.y, angle, a.matches, a.rms * 2);
+        std::string motion = format_motion(stack.exposure, a.matches, a.rms * 2);
         std::string status = motion + " · " + sub;
         std::string focus_str = format_focus(focus.stars, focus.fwhm, stack_width);
 
@@ -550,10 +740,14 @@ static void run_worker(const Config &cfg, Calibration &calibration,
                 bool is_reset = (state == "RESET");
                 QString qfocus = QString::fromStdString(focus_str);
                 QString qstatus = QString::fromStdString(status);
+                astro::PlateSolution sol_copy = stack_solution;
+                bool tried = stack_solve_tried;
+                int bin_val = cfg.bin;
                 QMetaObject::invokeMethod(win, [win, img = std::move(qimg), cnt, stars, ffwhm,
-                                                qfocus, qstatus, slow, is_reset, queued]() mutable {
+                                                qfocus, qstatus, slow, is_reset, queued,
+                                                sol_copy, tried, bin_val]() mutable {
                     win->showFrame(std::move(img), cnt, stars, ffwhm, qfocus, qstatus,
-                                   slow, is_reset, queued);
+                                   slow, is_reset, queued, sol_copy, tried, bin_val);
                 }, Qt::QueuedConnection);
             }
         }
@@ -566,6 +760,30 @@ static void run_worker(const Config &cfg, Calibration &calibration,
             std::cout << "[" << now << "] " << latest.name << " -> " << state << ": "
                       << stack.count << "f · " << focus_str << " · " << status
                       << " | " << queued << " in queue" << std::endl;
+            if (solved_newly) {
+                std::cout << "  [Plate] " << format_sky_radec(stack_solution.ra_deg, stack_solution.dec_deg)
+                          << " · FOV " << stack_solution.fov_w_deg << "°×" << stack_solution.fov_h_deg
+                          << "° · " << stack_solution.matched_stars << " stars · RMS "
+                          << stack_solution.rms_px << " px (" << stack_solution.solve_ms << " ms)";
+                astro::DsoObject tgt;
+                if (shared_target.get(tgt)) {
+                    auto pr = stack_solution.project_sky(tgt.ra_deg, tgt.dec_deg);
+                    if (pr.valid) {
+                        std::cout << " | Target " << tgt.primary_label() << ": ";
+                        if (pr.in_fov)
+                            std::cout << "IN FOV (" << pr.sep_deg << "° from center)";
+                        else
+                            std::cout << pr.sep_deg << "° away (dir "
+                                      << pr.dir_x << ", " << pr.dir_y << ")";
+                    }
+                }
+                std::cout << std::endl;
+            } else if (solve_failed_now) {
+                std::cout << "  [Plate] unsolved (" << used_plate_stars << " bright stars, ";
+                if (used_fov_hint > 0.0) std::cout << "fov_hint=" << used_fov_hint << "°";
+                else std::cout << "blind";
+                std::cout << ", " << stack_solution.solve_ms << " ms)" << std::endl;
+            }
         }
         prune_rolling();
     }
@@ -584,28 +802,79 @@ int main(int argc, char **argv) {
 
     try {
         std::error_code ec;
-        fs::create_directories(cfg.watch_dir, ec);
-        if (ec) {
-            std::cerr << "Could not create watch directory " << cfg.watch_dir << ": " << ec.message() << '\n';
-            return 1;
+        if (fs::is_regular_file(cfg.watch_dir, ec) && !ec) {
+            cfg.single_file = fs::weakly_canonical(cfg.watch_dir);
+            cfg.watch_dir = cfg.single_file.parent_path();
+        } else {
+            fs::create_directories(cfg.watch_dir, ec);
+            if (ec) {
+                std::cerr << "Could not create watch directory " << cfg.watch_dir << ": " << ec.message() << '\n';
+                return 1;
+            }
+            cfg.watch_dir = fs::weakly_canonical(cfg.watch_dir);
         }
-        cfg.watch_dir = fs::weakly_canonical(cfg.watch_dir);
         if (!cfg.dark.empty()) cfg.dark = fs::weakly_canonical(cfg.dark);
         if (!cfg.flat.empty()) cfg.flat = fs::weakly_canonical(cfg.flat);
 
         std::string resolution = (cfg.bin == 1)
             ? "full resolution"
             : (std::to_string(cfg.bin) + "×" + std::to_string(cfg.bin) + " binned");
-        std::cout << "Starting native NEF stacker (" << resolution << ")... watching "
-                  << cfg.watch_dir.string() << std::endl;
+        if (!cfg.single_file.empty()) {
+            std::cout << "Opening single NEF (" << resolution << "): "
+                      << cfg.single_file.string() << std::endl;
+        } else {
+            std::cout << "Starting native NEF stacker (" << resolution << ")... watching "
+                      << cfg.watch_dir.string() << std::endl;
+        }
 
         Calibration calibration(cfg.dark, cfg.flat);
+
+        astro::StarDatabase star_db;
+        astro::DsoCatalog dso_catalog;
+        const fs::path cat_dir = find_catalog_dir(cfg, argv[0]);
+        if (!cfg.no_solve) {
+            std::string err;
+            if (star_db.load((cat_dir / "stars.db").string(), &err)) {
+                std::cout << "Loaded star database (" << star_db.header().num_stars
+                          << " stars, " << star_db.header().num_patterns << " quads, FOV "
+                          << star_db.header().min_fov_deg << "°–" << star_db.header().max_fov_deg
+                          << "°)" << std::endl;
+            } else {
+                std::cerr << "Note: plate solving disabled (" << err << ")" << std::endl;
+            }
+        }
+        {
+            std::string err;
+            if (dso_catalog.load((cat_dir / "dso.tsv").string(), &err)) {
+                std::cout << "Loaded DSO catalog (" << dso_catalog.size() << " objects)" << std::endl;
+            } else if (!cfg.target.empty()) {
+                std::cerr << "livestack: error: cannot resolve --target '" << cfg.target
+                          << "' (" << err << ")\n";
+                return 2;
+            }
+        }
+
+        SharedTarget shared_target;
+        const astro::DsoObject *initial_target = nullptr;
+        if (!cfg.target.empty()) {
+            initial_target = dso_catalog.find_best(cfg.target);
+            if (!initial_target) {
+                std::cerr << "livestack: error: unknown DSO target '" << cfg.target << "'\n";
+                return 2;
+            }
+            shared_target.set(initial_target);
+            std::cout << "Target locked: " << initial_target->display_name()
+                      << " (" << format_sky_radec(initial_target->ra_deg, initial_target->dec_deg)
+                      << ")" << std::endl;
+        }
+
         std::atomic<bool> reset_requested{false};
         std::atomic<int> desired_stretch{int(cfg.stretch_mode)};
         std::atomic<bool> desired_filter{cfg.quality_filter};
 
         if (cfg.no_view) {
-            run_worker(cfg, calibration, nullptr, reset_requested, desired_stretch, desired_filter);
+            run_worker(cfg, calibration, star_db, shared_target, nullptr,
+                       reset_requested, desired_stretch, desired_filter);
             std::cout << "\nStopping..." << std::endl;
             return 0;
         }
@@ -619,7 +888,21 @@ int main(int argc, char **argv) {
                             [&](StretchMode m) { desired_stretch = int(m); },
                             cfg.stretch_mode,
                             [&](bool on) { desired_filter = on; },
-                            cfg.quality_filter);
+                            cfg.quality_filter,
+                            &dso_catalog,
+                            [&](const astro::DsoObject *obj) {
+                                shared_target.set(obj);
+                                if (obj) {
+                                    std::cout << "[" << now_hms() << "] Target: "
+                                              << obj->display_name() << " ("
+                                              << format_sky_radec(obj->ra_deg, obj->dec_deg)
+                                              << ")" << std::endl;
+                                } else {
+                                    std::cout << "[" << now_hms() << "] Target cleared" << std::endl;
+                                }
+                            });
+        win.setPlateSolvingAvailable(!cfg.no_solve && star_db.loaded());
+        if (initial_target) win.setTarget(initial_target);
         win.setWaiting(QString("Watching %1 — waiting for images...")
                            .arg(QString::fromStdString(cfg.watch_dir.string())));
         win.show();
@@ -633,7 +916,8 @@ int main(int argc, char **argv) {
         sig_timer.start(100);
 
         std::thread worker([&]() {
-            run_worker(cfg, calibration, &win, reset_requested, desired_stretch, desired_filter);
+            run_worker(cfg, calibration, star_db, shared_target, &win,
+                       reset_requested, desired_stretch, desired_filter);
         });
 
         int rc = app.exec();
