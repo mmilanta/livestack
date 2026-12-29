@@ -1,6 +1,6 @@
 # LiveStack
 
-Minimal, low-latency auto-resetting live-stacking folder watcher for RGGB Nikon NEF frames — built as a single native **C++17 / Qt6** binary (`livestack`).
+Two native **C++17 / Qt6** tools for astrophotography. `livecapture` controls a USB camera and downloads photos. `livestack` watches a folder and live-stacks incoming RGGB Nikon NEFs. You can run either one on its own.
 
 - **Camera stays still:** Reads each incoming `.nef` directly with LibRaw, applies optional master dark/flat calibration, aligns with translation and rotation, stacks in memory at full native sensor resolution by default (or 2×2 / 4×4 binned with `--bin`), and streams the stretched RGB image directly into the Qt6 viewer in memory with zero temp-file I/O.
 - **Camera moves / match fails:** Immediately displays the new frame and starts a new stack on it (or holds the previous stack for `--max-misses` consecutive misses).
@@ -20,11 +20,65 @@ Minimal, low-latency auto-resetting live-stacking folder watcher for RGGB Nikon 
 make
 ```
 
-Run tests with:
+`make livecapture` builds just the camera UI. It needs Qt6 Widgets and Concurrent, LibRaw, a C++17 compiler, Make and pkg-config. Real capture also needs the `gphoto2` command.
+
+Run both test suites with:
 
 ```bash
 make test
 ```
+
+---
+
+## LiveCapture
+
+### Try it without a camera
+
+```bash
+./livecapture --demo
+```
+
+Set **Frames** to 3, leave **Interval** at 0 and press **Ctrl+Enter**. Watch the counter, progress bar and last filename. Demo mode never calls `gphoto2`. It uses separate preferences and writes sample star-field PNGs under `~/Pictures/LiveCapture Demo/stream` by default. Each simulated shot takes 1.2 seconds. Selected settings are stored as PNG metadata. These samples won't trigger the NEF stacker.
+
+### Capture from USB
+
+```bash
+./livecapture                         # remembers the last root and subfolder
+./livecapture ~/Documents/astro/night1 # override the session root
+```
+
+Connect the camera, close other camera apps and press **F5**. Select a camera if several are connected. The header shows the port and available battery, serial and firmware details. **Settings** searches the camera's configuration by name or path. Read-only information and one-shot device actions are displayed without controls. Changes are sent at the start of capture. Rescan after changing settings on the camera body.
+
+Choose **Current camera** for a single shot using the camera's settings, or pick **Stream**, **Lights**, **Darks**, **Biases** or **Flats** for the Nikon examples below. Check the settings against your lens and camera before shooting. **Save** creates or replaces a personal preset with the main camera controls, edited advanced settings, frame count, interval and bulb duration. Uncheck **Include subfolder** to leave the current folder alone when loading it. Presets never change the root.
+
+Type a relative subfolder such as `M31/lights`, or leave it blank for the root. Missing folders are created when you start. For live stacking, choose **Stream** and open `./livestack ~/Documents/astro/stream` in another terminal, adjusting the path to match the destination shown.
+
+LiveCapture names each shot using only its local start timestamp down to milliseconds, for example `20261229_004015_237.nef`. A RAW and JPEG pair shares the same timestamp. If a timestamp is taken, LiveCapture advances to the next free millisecond. Demo PNGs follow the same rule. Downloads go into a private temporary directory with overwrite prompts disabled. LiveCapture moves completed files into the session without replacing existing photos. If the move fails, the error shows where to recover the download.
+
+**Frames** set to 0 shoots continuously. **Interval** measures seconds between shot starts. Each download finishes before the next shot starts. Select **Bulb** on supported cameras to show the duration field. LiveCapture requests that the camera retain copies on its card (`--keep`). Check free space before a long run. Stop or close the window to finish the current shot and end the sequence.
+
+### Reviewing shots
+
+Enlarge the window or press **F11** to see a preview next to the controls in a wide window or above them in a tall one. LiveCapture shows the newest JPEG, PNG or embedded NEF preview in the destination folder. Use the arrows to review earlier files and **Latest** to resume following new shots. Scroll to zoom, drag to pan and double-click to fit. This view reads saved photos and leaves the USB connection free for capture.
+
+The window follows the active Omarchy palette and uses a dark fallback elsewhere. All controls are also clickable.
+
+| Key | Action |
+|---|---|
+| Ctrl+Enter / Esc | Start / stop capture |
+| F5 / F1 | Rescan / show shortcuts |
+| F11 | Toggle full screen |
+| Alt+Left / Right / End | Previous photo / next photo / follow latest |
+| Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / out / fit preview |
+| Ctrl+P / Ctrl+S | Pick / save a preset |
+| Ctrl+, | Open all camera settings |
+| Ctrl+F / ↓ | Filter settings / edit first match |
+| Alt+S / A / I | Shutter / aperture / ISO |
+| Alt+M / Q / N | Mode / quality / long exposure noise reduction |
+| Alt+F / T / B | Frames / interval / bulb duration |
+| Alt+R / D | Root / subfolder |
+| Tab / Shift+Tab | Next / previous control |
+| Ctrl+Q / Ctrl+W | Close |
 
 ---
 
@@ -115,6 +169,8 @@ The stack stays in memory and is discarded on reset or exit. `--no-view` runs he
 
 ### Terminal 2 — Capture into the watched folder
 
+Run `./livecapture ~/Documents/astro` and choose **Stream**, or use the following commands directly.
+
 ```bash
 mkdir -p ~/Documents/astro/stream
 
@@ -130,10 +186,10 @@ gphoto2 \
   --capture-image-and-download \
   --frames 0 \
   --interval 10 \
-  --filename ~/Documents/astro/stream/sky_%Y%m%d_%H%M%S.%C
+  --skip-existing --filename ~/Documents/astro/stream/%Y%m%d_%H%M%S.%C
 ```
 
-- Using `%Y%m%d_%H%M%S` prevents overwrite prompts and ensures every frame is treated as new.
+- The manual commands use second-resolution timestamps. Use LiveCapture for millisecond resolution.
 - On a static tripod, keep shutter short enough to avoid star trails (`1/2`s at 135mm); on an equatorial mount, use `15`–`30`s at `ISO 800` with `--interval` set above your exposure + frame processing time (or pass `--bin 2` / `--bin 4` for faster cadence).
 
 ### `livestack` CLI Options (`./livestack --help`)
@@ -167,7 +223,7 @@ Create a standard 4-folder layout for a session:
 mkdir -p ~/Documents/astro/session1/{lights,darks,biases,flats}
 ```
 
-### Exposures up to 30 seconds (example: 120 × 15s at ISO 800 on EQ mount)
+### Exposures up to 30 seconds (example: 120 × 30s at ISO 800 on EQ mount)
 
 ```bash
 gphoto2 \
@@ -175,14 +231,14 @@ gphoto2 \
   --set-config imagequality="NEF (Raw)" \
   --set-config f-number=f/2.2 \
   --set-config iso=800 \
-  --set-config shutterspeed2=15 \
+  --set-config shutterspeed2=30 \
   --set-config longexpnr=Off
 
 gphoto2 \
   --capture-image-and-download \
   --frames 120 \
-  --interval 20 \
-  --filename ~/Documents/astro/session1/lights/light_%04n.%C
+  --interval 35 \
+  --skip-existing --filename ~/Documents/astro/session1/lights/%Y%m%d_%H%M%S.%C
 ```
 
 ### Bulb exposures > 30 seconds (example: 60 × 60s on EQ mount)
@@ -202,7 +258,7 @@ for i in $(seq -w 1 60); do
     --wait-event=60s \
     --set-config bulb=0 \
     --wait-event-and-download=5s \
-    --filename ~/Documents/astro/session1/lights/light_${i}.%C
+    --skip-existing --filename ~/Documents/astro/session1/lights/%Y%m%d_%H%M%S.%C
   sleep 3
 done
 ```
@@ -221,19 +277,19 @@ gphoto2 \
   --capture-image-and-download \
   --frames 40 \
   --interval 3 \
-  --filename ~/Documents/astro/session1/biases/bias_%04n.%C
+  --skip-existing --filename ~/Documents/astro/session1/biases/%Y%m%d_%H%M%S.%C
 ```
 
 ### Darks (20–30 frames — lens cap ON, same shutter speed & temperature as lights)
 
-For exposures ≤ 30s (e.g. matching `15`s lights):
+For exposures ≤ 30s (e.g. matching `30`s lights):
 ```bash
-gphoto2 --set-config shutterspeed2=15
+gphoto2 --set-config shutterspeed2=30
 gphoto2 \
   --capture-image-and-download \
   --frames 25 \
-  --interval 20 \
-  --filename ~/Documents/astro/session1/darks/dark_%04n.%C
+  --interval 35 \
+  --skip-existing --filename ~/Documents/astro/session1/darks/%Y%m%d_%H%M%S.%C
 ```
 
 For Bulb lights (e.g. matching `60`s lights):
@@ -245,7 +301,7 @@ for i in $(seq -w 1 20); do
     --wait-event=60s \
     --set-config bulb=0 \
     --wait-event-and-download=5s \
-    --filename ~/Documents/astro/session1/darks/dark_${i}.%C
+    --skip-existing --filename ~/Documents/astro/session1/darks/%Y%m%d_%H%M%S.%C
   sleep 3
 done
 ```
@@ -260,7 +316,7 @@ gphoto2 \
   --capture-image-and-download \
   --frames 25 \
   --interval 3 \
-  --filename ~/Documents/astro/session1/flats/flat_%04n.%C
+  --skip-existing --filename ~/Documents/astro/session1/flats/%Y%m%d_%H%M%S.%C
 ```
 
 ## License

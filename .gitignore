@@ -7,3 +7,5 @@ native-rotation-test
 *.ppm
 *.tmp
 saved_stacks/
+livecapture
+capture-test
